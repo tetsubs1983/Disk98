@@ -1,0 +1,590 @@
+"""コア (イメージ形式 + FAT) の自動テスト。 python test_core.py
+
+イメージはすべて一時フォルダに作る。FAT の検証には本体とは別に書いた簡易リーダー (ref_tree) を使う。
+"""
+import os
+import random
+import struct
+import tempfile
+import threading
+import unittest
+from datetime import datetime
+
+from d98core import fat, images
+from d98core.fat import Volume, find_partitions, format_floppy
+from d98core.images import DiskError, open_image
+
+T = datetime(1995, 6, 7, 12, 34, 56)
+
+
+def vol_of(path, n=0, part=0):
+    img = open_image(path)[n]
+    return Volume(img, find_partitions(img)[part])
+
+
+def ref_tree(raw, off=0, bits=None):
+    """仕様どおりに素朴に読む独立実装。{パス: 内容 | None (フォルダ)} を返し、2 つの FAT の一致も見る。"""
+    bps, spc, res, nf, root, tot, _m, spf = struct.unpack_from("<HBHBHHBH", raw, off + 11)
+    tot = tot or struct.unpack_from("<I", raw, off + 32)[0]
+    rc = 0
+    if not spf:
+        spf, _, _, rc = struct.unpack_from("<IHHI", raw, off + 36)
+    f0 = off + res * bps
+    f = raw[f0:f0 + spf * bps]
+    for k in range(nf):
+        assert raw[f0 + k * spf * bps:f0 + (k + 1) * spf * bps] == f, "FAT mismatch"
+    rootoff = f0 + nf * spf * bps
+    data = rootoff + root * 32
+    n = (tot * bps - (data - off)) // (spc * bps)
+    bits = bits or (32 if rc else 12 if n < 4085 else 16)
+
+    def nxt(c):
+        if bits == 12:
+            v = int.from_bytes(f[c * 3 // 2:c * 3 // 2 + 2], "little")
+            return v >> 4 if c % 2 else v & 0xFFF
+        w = bits // 8
+        return int.from_bytes(f[c * w:c * w + w], "little") & 0x0FFFFFFF
+
+    def body(c):
+        out, used = b"", 0
+        while c < (1 << (28 if bits == 32 else bits)) - 8:
+            assert 2 <= c < n + 2 and used <= n
+            o = data + (c - 2) * spc * bps
+            out += raw[o:o + spc * bps]
+            c, used = nxt(c), used + 1
+        return out
+
+    tree = {}
+
+    def walk(buf, path):
+        for i in range(0, len(buf), 32):
+            e = buf[i:i + 32]
+            if e[0] == 0:
+                break
+            if e[0] == 0xE5 or e[11] & 8 or e[0] == 0x2E:
+                continue
+            nm = (b"\xE5" + e[1:8] if e[0] == 5 else e[:8]).rstrip() + (b"." + e[8:11].rstrip() if e[8:11].strip() else b"")
+            p = path + "/" + nm.decode("cp932")
+            hi, _, _, lo, size = struct.unpack("<HHHHI", e[20:])
+            c = lo | hi << 16
+            assert p not in tree
+            if e[11] & 16:
+                tree[p] = None
+                walk(body(c), p)
+            else:
+                tree[p] = body(c)[:size] if c else b""
+                assert len(tree[p]) == size
+    walk(body(rc) if rc else raw[rootoff:data], "")
+    return tree
+
+
+def make_fat_hd(cyls, heads, spt, ss, start_cyl, bits, bps, spc, sid, root=512):
+    """区画 1 つの PC-98 ハードディスクの中身を作る。"""
+    total = cyls * heads * spt * ss
+    d = bytearray(total)
+    d[4:8] = b"IPL1"
+    if ss == 512:
+        d[510:512] = b"\x55\xAA"
+    tbl = ss
+    d[tbl:tbl + 32] = struct.pack("<BBHBBHBBHBBH", 0xA0, 0x80 | sid, 0, 0, 0, start_cyl, 0, 0, start_cyl,
+                                  spt - 1, heads - 1, cyls - 1) + "MS-DOS 領域".encode("cp932").ljust(16)
+    off = start_cyl * heads * spt * ss
+    secs = (total - off) // bps
+    n = secs // spc
+    spf = (n * bits // 8 + bps) // bps
+    if bits == 32:
+        struct.pack_into("<HBHBHHBHHHII", d, off + 11, bps, spc, 32, 2, 0, 0, 0xF8, 0, spt, heads, 0, secs)
+        struct.pack_into("<IHHIHH", d, off + 36, spf, 0, 0, 2, 1, 6)
+        d[off + bps + 484:off + bps + 496] = b"rrAa" + struct.pack("<II", 1234, 5)
+        res = 32
+    else:
+        res = 1
+        struct.pack_into("<HBHBHHBHHHII", d, off + 11, bps, spc, 1, 2, root, secs if secs < 65536 else 0, 0xF8, spf,
+                         spt, heads, 0, 0 if secs < 65536 else secs)
+    for k in range(2):
+        o = off + (res + k * spf) * bps
+        d[o:o + bits // 4] = {12: b"\xF8\xFF\xFF", 16: b"\xF8\xFF\xFF\xFF",
+                              32: b"\xF8\xFF\xFF\x0F\xFF\xFF\xFF\x0F"}[bits][:bits // 4]
+        if bits == 32:
+            d[o + 8:o + 12] = b"\xFF\xFF\xFF\x0F"
+    return bytes(d), off
+
+
+def hdi(body, c, h, s, ss):
+    return struct.pack("<8I", 0, 0, 4096, len(body), ss, s, h, c).ljust(4096, b"\0") + body
+
+
+def nhd(body, c, h, s, ss):
+    return (b"T98HDDIMAGE.R0\0\0" + bytes(256) + struct.pack("<IIHHH", 512, c, h, s, ss)).ljust(512, b"\0") + body
+
+
+def thd(body, c, h, s, ss):
+    return struct.pack("<H", c).ljust(256, b"\0") + body
+
+
+def vhd1(body, c, h, s, ss):
+    return (b"VHD1.00\0" + bytes(132) + struct.pack("<HHBBHI", len(body) >> 20, ss, s, h, c, c * h * s)).ljust(220, b"\0") + body
+
+
+def slh(body, c, h, s, ss):
+    return (b"HDIM" + struct.pack("<Q4I", len(body), ss, c, h, s)).ljust(512, b"\0") + body
+
+
+def footer(body_len, c, h, s, kind, off):
+    f = bytearray(512)
+    f[:8] = b"conectix"
+    struct.pack_into(">IIQ", f, 8, 2, 0x10000, off)
+    struct.pack_into(">QQHBBI", f, 40, body_len, body_len, c, h, s, kind)
+    return bytes(f)
+
+
+def vpc_fixed(body, c, h, s, ss):
+    return body + footer(len(body), c, h, s, 2, 0xFFFFFFFFFFFFFFFF)
+
+
+def vpc_dynamic(body, c, h, s, ss, block=1 << 19):
+    ft = footer(len(body), c, h, s, 3, 512)
+    n = -(-len(body) // block)
+    hdr = (b"cxsparse" + struct.pack(">QQIII", 0xFFFFFFFFFFFFFFFF, 1536, 0x10000, n, block)).ljust(1024, b"\0")
+    batlen = -(-n * 4 // 512) * 512
+    bat, out, pos = [], b"", 1536 + batlen
+    bm = (block // 512 // 8 + 511) // 512 * 512
+    for i in range(n):
+        b = body[i * block:(i + 1) * block].ljust(block, b"\0")
+        if any(b):
+            bat.append(pos // 512)
+            out += b"\xFF" * bm + b
+            pos += bm + block
+        else:
+            bat.append(0xFFFFFFFF)
+    return ft + hdr + struct.pack(f">{n}I", *bat).ljust(batlen, b"\xFF") + out + ft
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.opened = []
+
+    def tearDown(self):
+        for v in self.opened:
+            v.img.close()
+        self.tmp.cleanup()
+
+    def put(self, name, data):
+        p = os.path.join(self.tmp.name, name)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def vol(self, path, n=0, part=0):
+        v = vol_of(path, n, part)
+        self.opened.append(v)
+        return v
+
+    def raw(self, path, n=0):
+        v = self.vol(path, n)
+        return v.img.read(0, v.img.size), v
+
+    def exercise(self, path, rounds=60, bits=None):
+        """乱数で操作を繰り返し、開き直して独立リーダーの結果とモデルを突き合わせる。"""
+        rnd = random.Random(1234)
+        v = self.vol(path)
+        size = v.csize
+        model, dirs = {}, {"": 0}
+        cap = min(v.total_bytes // 12, 300000)
+        for i in range(rounds):
+            op = rnd.random()
+            files = [k for k, x in model.items() if x is not None]
+            if op < 0.5 or not files:
+                d = rnd.choice(list(dirs))
+                data = rnd.randbytes(rnd.choice([0, 1, size - 1, size, size + 1, rnd.randrange(cap)]))
+                nm = rnd.choice(["F%d.DAT" % i, "漢字%d.TXT" % (i % 9), "ソ表%d.能" % (i % 5), "ﾊﾝｶｸ.%d" % (i % 3)])
+                got = v.write_file(dirs[d], nm, data, T)
+                self.assertEqual(got, nm)
+                model[d + "/" + nm] = data
+            elif op < 0.62 and len(dirs) < 8:
+                d = rnd.choice(list(dirs))
+                nm = "DIR%d" % i
+                dirs[d + "/" + nm] = v.mkdir(dirs[d], nm, T)
+                model[d + "/" + nm] = None
+            else:
+                k = rnd.choice(files)
+                d, nm = k.rsplit("/", 1)
+                e = v.find(dirs[d], nm)
+                self.assertEqual(v.read_file(e), model[k])
+                if op < 0.8:
+                    v.delete(e)
+                    del model[k]
+                elif op < 0.9:
+                    v.rename(dirs[d], e, "R%d.BIN" % i)
+                    model[d + "/R%d.BIN" % i] = model.pop(k)
+                else:
+                    t = rnd.choice(list(dirs))
+                    if t + "/" + nm in model:
+                        continue
+                    v.move(e, dirs[t])
+                    model[t + "/" + nm] = model.pop(k)
+        self.assertEqual(v.check(), [])
+        free = v.free_clusters()
+        img = open_image(path)[0]
+        part = find_partitions(img)[0]
+        v2 = Volume(img, part)
+        self.opened.append(v2)
+        self.assertEqual(v2.free_clusters(), free)
+        self.assertEqual(ref_tree(img.read(0, img.size), part.offset, bits), model)
+        # 全部消すと空き容量が元へ戻る
+        for e in v2.list(0):
+            v2.delete(e)
+        self.assertEqual(v2.check(), [])
+        self.assertEqual(v2.free_clusters(), v2.nclus - (1 if v2.bits == 32 else 0))
+
+
+class Floppy(Base):
+    def test_all_formats_random_ops(self):
+        for gname, geo in fat.NEW_FD.items():
+            for ext in images.FD_WRITE_KINDS:
+                with self.subTest(gname + ext):
+                    p = self.put("a." + ext, images.build_floppy(ext, geo, format_floppy(geo, "ラベル"), "名前"))
+                    v = self.vol(p)
+                    self.assertEqual(v.label(), "ラベル")
+                    self.assertEqual(v.img.geometry, geo)
+                    self.exercise(p)
+
+    def test_standard_sizes(self):
+        geo = (77, 2, 8, 1024)
+        self.assertEqual(self.vol(self.put("a.hdm", format_floppy(geo))).total_bytes, 1250304)
+        self.assertEqual(len(images.build_floppy("d88", geo, format_floppy(geo))), 688 + 1232 * 1040)
+
+    def test_no_bpb(self):
+        for geo in fat.NEW_FD.values():
+            d = bytearray(format_floppy(geo))
+            d[:512] = b"\xEB\x1C\x90" + b"OLD DOS".ljust(509, b"\x11")
+            p = self.put("old.d88", images.build_floppy("d88", geo, bytes(d)))
+            v = self.vol(p)
+            v.write_file(0, "A.TXT", b"abc")
+            self.assertEqual(self.vol(p).read_file(self.vol(p).find(0, "A.TXT")), b"abc")
+
+    def test_convert_roundtrip(self):
+        geo = (77, 2, 8, 1024)
+        p = self.put("a.hdm", format_floppy(geo))
+        self.vol(p).write_file(0, "A.BIN", os.urandom(50000))
+        src, _ = self.raw(p)
+        for a in ("d88", "fdi", "nfd", "xdf"):
+            q = os.path.join(self.tmp.name, "conv." + a)
+            images.convert(open_image(p)[0], q)
+            self.assertEqual(self.raw(q)[0], src)
+            p = q
+
+    def test_multi_d88(self):
+        geo = (77, 2, 8, 1024)
+        one = [images.build_floppy("d88", geo, format_floppy(geo), n) for n in ("DISK A", "DISK B")]
+        p = self.put("m.d88", b"".join(one))
+        disks = open_image(p)
+        self.assertEqual([d.label for d in disks], ["DISK A", "DISK B"])
+        va, vb = (Volume(d, find_partitions(d)[0]) for d in disks)
+        vb.write_file(0, "B.TXT", b"bbb")
+        va.write_file(0, "A.TXT", b"aaa")       # 同じファイルを共有していても連続して書ける
+        self.assertEqual([e.name for e in self.vol(p, 0).list()], ["A.TXT"])
+        self.assertEqual([e.name for e in self.vol(p, 1).list()], ["B.TXT"])
+
+    def test_d88_scrambled_and_protected_track(self):
+        """セクタ順がばらばら (インターリーブ)、特殊トラック・未フォーマットトラック混在でも読める。"""
+        geo = (77, 2, 8, 1024)
+        data = bytearray(format_floppy(geo))
+        body, ptr = bytearray(), [0] * 164
+        for t in range(154):
+            if t == 150:
+                continue
+            ptr[t] = 0x2B0 + len(body)
+            secs = [(r, 1024, 3) for r in (1, 5, 2, 6, 3, 7, 4, 8)] if t != 151 else [(0xF7, 256, 1)] * 3
+            for r, ln, n in secs:
+                body += struct.pack("<4BH3B4xBH", t // 2, t % 2, r, n, len(secs), 0, 0, 0xB0 if r == 2 else 0, 0, ln)
+                body += data[(t * 8 + r - 1) * 1024:][:1024] if ln == 1024 else bytes(ln)
+        head = bytes(26) + b"\x10\x20" + struct.pack("<I", 0x2B0 + len(body)) + struct.pack("<164I", *ptr)
+        p = self.put("s.d88", head + body)
+        v = self.vol(p)
+        with self.assertRaises(DiskError):       # プロテクト中は書けない
+            v.write_file(0, "X", b"1")
+        images.clear_protect(v.img)
+        blob = os.urandom(200000)
+        v.write_file(0, "X.BIN", blob)
+        v = self.vol(p)
+        self.assertEqual(v.read_file(v.find(0, "x.bin")), blob)
+        before = open(p, "rb").read()
+        with self.assertRaises(DiskError):       # 未フォーマット部へ届く書き込みは全体を取り消す
+            v.write_file(0, "BIG.BIN", bytes(1040000))
+        self.assertEqual(open(p, "rb").read(), before)
+        self.assertEqual([e.name for e in v.list()], ["X.BIN"])
+        self.assertEqual(v.check(), [])
+
+    def test_trackmap_dcp_dim(self):
+        geo = (77, 2, 8, 1024)
+        data = format_floppy(geo)
+        for ext, hdr in (("dcp", 162), ("dim", 256)):
+            head = bytearray(hdr)
+            head[0] = 1 if ext == "dcp" else 0
+            if ext == "dim":
+                head[0xAB:0xB7] = b"DIFC HEADER "
+            body = b""
+            for t in range(154):
+                if t in (0, 1, 5, 100):
+                    head[1 + t] = 1
+                    body += data[t * 8192:(t + 1) * 8192]
+            p = self.put("t." + ext, bytes(head) + body)
+            self.exercise(p)
+
+    def test_vfdd(self):
+        geo = (77, 2, 8, 1024)
+        data = format_floppy(geo)
+        ids, body = b"", b""
+        base = 220 + 160 * 26 * 12 + 32
+        for t in range(160):
+            for s in range(26):
+                if t < 154 and s < 8:
+                    sec = data[(t * 8 + s) * 1024:][:1024]
+                    if len(set(sec)) == 1:
+                        ids += struct.pack("<8Bi", t // 2, t % 2, s + 1, 3, sec[0], 0, 1, 1, -1)
+                    else:
+                        ids += struct.pack("<8Bi", t // 2, t % 2, s + 1, 3, 0, 0, 1, 1, base + len(body))
+                        body += sec
+                else:
+                    ids += b"\xFF" * 12
+        self.exercise(self.put("v.fdd", b"VFD1.00\0".ljust(220, b"\0") + ids + bytes(32) + body))
+
+    def test_nfd_r1_with_retry(self):
+        geo = (77, 2, 8, 1024)
+        data = format_floppy(geo)
+        hdrs, body, ptrs = b"", b"", []
+        hbase = 0x120 + 164 * 4 + 16
+        for t in range(154):
+            ptrs.append(hbase + len(hdrs))
+            diag = t == 30
+            hdrs += struct.pack("<HH12x", 8, int(diag))
+            for s in range(8):
+                retry = 2 if (t, s) == (20, 3) else 0
+                hdrs += struct.pack("<12B4x", t // 2, t % 2, s + 1, 3, 1, 0, 0, 0, 0, 0, retry, 0x90)
+                body += data[(t * 8 + s) * 1024:][:1024] + b"\xEE" * 1024 * retry
+            if diag:
+                hdrs += struct.pack("<10BIBx", 0x46, 0, 0, 1, 3, 0, 0, 0, 0, 1, 500, 0x90)
+                body += b"\xDD" * 1000
+        head = (b"T98FDDIMAGE.R1\0\0" + bytes(256) + struct.pack("<IBB10x", hbase + len(hdrs), 0, 2)
+                + struct.pack("<164I", *(ptrs + [0] * 10)) + bytes(16))
+        p = self.put("r1.nfd", head + hdrs + body)
+        self.assertEqual(self.raw(p)[0], data)
+        self.exercise(p)
+
+    def test_errors(self):
+        for name, data in {"a.d88": b"", "b.d88": b"x" * 5000, "c.fdi": bytes(40), "d.hdm": b"1" * 999,
+                           "e.nfd": b"T98FDDIMAGE.R1", "f.hdi": bytes(5000), "g.dcp": b"\x01" * 162,
+                           "h.hdm": bytes(1261568), "i.nhd": b"T98HDDIMAGE.R0", "j.thd": b"",
+                           "k.d88": bytes(0x1C) + struct.pack("<I", 0x2B0) + bytes(0x290)}.items():
+            with self.subTest(name), self.assertRaises(DiskError):
+                p = self.put(name, data)
+                for i in open_image(p):
+                    self.addCleanup(i.close)
+                    find_partitions(i)
+
+    def test_fuzz_never_crashes(self):
+        """壊れたイメージでも DiskError 以外の例外を出さず、止まらない。"""
+        rnd = random.Random(5)
+        geo = (77, 2, 8, 1024)
+        srcs = {e: images.build_floppy(e, geo, format_floppy(geo)) for e in ("d88", "fdi", "nfd", "hdm")}
+        for n in range(240):
+            ext = rnd.choice(list(srcs))
+            d = bytearray(srcs[ext])
+            for _ in range(rnd.choice([1, 5, 40])):
+                d[rnd.randrange(rnd.choice([1200, 80000]))] = rnd.randrange(256)
+            p = self.put("z%d.%s" % (n, ext), d[:rnd.choice([len(d), rnd.randrange(len(d))])])
+            try:
+                img = open_image(p)[0]
+                v = Volume(img, find_partitions(img)[0])
+                v.check()
+                v.write_file(0, "A", b"1" * 5000)
+            except DiskError:
+                pass
+
+
+class Hard(Base):
+    def test_containers(self):
+        for ext, wrap, geo, bps, spc, bits, sid in (
+                ("hdi", hdi, (153, 8, 33, 256), 1024, 4, 12, 0x01), ("thd", thd, (310, 8, 33, 256), 1024, 4, 12, 0x01),
+                ("nhd", nhd, (600, 8, 17, 512), 1024, 2, 16, 0x11), ("hdd", vhd1, (320, 8, 32, 256), 1024, 4, 12, 0x01),
+                ("slh", slh, (600, 8, 17, 512), 1024, 2, 16, 0x11), ("vhd", vpc_fixed, (600, 8, 17, 512), 2048, 1, 16, 0x21),
+                ("vhd", vpc_dynamic, (600, 8, 17, 512), 512, 8, 16, 0x21), ("hdn", lambda b, *a: b, (300, 8, 25, 512), 512, 4, 16, 0x21),
+                ("hda", lambda b, *a: b, (300, 16, 63, 512), 512, 1, 32, 0x61),
+                ("nhd", nhd, (600, 8, 17, 512), 1024, 32, 16, 0x11)):   # 最後: クラスタ数が少ない FAT16
+            with self.subTest(ext + wrap.__name__ + str(bits)):
+                body, off = make_fat_hd(*geo, 1, bits, bps, spc, sid)
+                p = self.put("h%d.%s" % (random.randrange(1 << 30), ext), wrap(body, *geo))
+                v = self.vol(p)
+                self.assertEqual((v.off, v.bits, v.part.name), (off, bits, "MS-DOS 領域"))
+                self.exercise(p, 40, bits)
+
+    def test_only_target_bytes_change(self):
+        """他の区画やヘッダに触らない。"""
+        geo = (600, 8, 17, 512)
+        body, off = make_fat_hd(*geo, 1, 16, 1024, 2, 0x11)
+        p = self.put("a.nhd", nhd(body, *geo))
+        a = open(p, "rb").read()
+        self.vol(p).write_file(0, "A.TXT", b"hello")
+        b = open(p, "rb").read()
+        self.assertEqual(len(a), len(b))
+        self.assertEqual(a[:512 + off], b[:512 + off])
+        self.assertLess(sum(x != y for x, y in zip(a, b)), 60)
+
+    def test_convert(self):
+        geo = (200, 8, 17, 512)
+        body, _ = make_fat_hd(*geo, 1, 12, 1024, 4, 0x01)
+        p = self.put("a.hdi", hdi(body, *geo))
+        for ext in ("nhd", "hdi"):
+            q = os.path.join(self.tmp.name, "b." + ext)
+            v = self.vol(p)
+            images.convert(v.img, q)
+            self.assertEqual(self.raw(q)[0], body)
+            self.assertEqual(self.vol(q).img.geometry, geo)
+            p = q
+
+
+class Behaviour(Base):
+    def fd(self):
+        return self.put("a.hdm", format_floppy((77, 2, 8, 1024)))
+
+    def test_external_change_blocks_write(self):
+        p = self.fd()
+        v = self.vol(p)
+        os.utime(p, (1, 1))
+        with self.assertRaises(DiskError):
+            v.write_file(0, "A", b"1")
+
+    @unittest.skipUnless(os.name == "nt", "Windows の共有違反の試験")
+    def test_save_survives_brief_lock(self):
+        """他のソフトが一瞬つかんでいても保存でき、つかんだままなら元のまま失敗する。"""
+        p = self.fd()
+        v = self.vol(p)
+        f = open(p, "rb")
+        t = threading.Timer(0.3, f.close)
+        t.start()
+        v.write_file(0, "A.TXT", b"1")
+        t.join()
+        self.assertEqual([e.name for e in self.vol(p).list()], ["A.TXT"])
+        with open(p, "rb") as f:
+            before = f.read()
+            with self.assertRaises(PermissionError):
+                v.write_file(0, "B.TXT", b"2")
+        self.assertEqual([e.name for e in v.list()], ["A.TXT"])
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(os.listdir(self.tmp.name), ["a.hdm"])
+
+    def test_disk_full_is_atomic(self):
+        p = self.fd()
+        v = self.vol(p)
+        v.write_file(0, "KEEP.TXT", b"keep")
+        before = open(p, "rb").read()
+        with self.assertRaises(DiskError), v.transaction():
+            v.write_file(0, "KEEP.TXT", b"changed")
+            v.write_file(0, "BIG.BIN", bytes(1300000))
+        self.assertEqual(open(p, "rb").read(), before)
+        self.assertEqual(v.read_file(v.find(0, "KEEP.TXT")), b"keep")
+        v.write_file(0, "FIT.BIN", bytes(v.free_bytes))
+        self.assertEqual(v.free_bytes, 0)
+
+    def test_root_full_and_subdir_grows(self):
+        v = self.vol(self.fd())
+        d = v.mkdir(0, "SUB")
+        for i in range(100):
+            v.write_file(d, "F%d" % i, b"")
+        self.assertEqual(len(v.list(d)), 100)
+        for i in range(191):
+            v.write_file(0, "F%d" % i, b"")
+        with self.assertRaises(DiskError):
+            v.write_file(0, "OVER", b"")
+        self.assertEqual(v.check(), [])
+
+    def test_names(self):
+        v = self.vol(self.fd())
+        self.assertEqual(v.write_file(0, "long file name.text", b"1"), "LONG_F~1.TEX")
+        self.assertEqual(v.write_file(0, "long file nice.text", b"1"), "LONG_F~2.TEX")
+        self.assertEqual(v.write_file(0, "日本語のファイル.txt", b"1"), "日本語~1.TXT")
+        self.assertEqual(v.write_file(0, "🎵.mid", b"1"), "_~1.MID")
+        self.assertEqual(v.write_file(0, "ァｱｱ.x", b"1"), "ァｱｱ.X")
+        e = v.find(0, "ァｱｱ.x")
+        for bad in ("toolongname", "a b", "a/b", "日本語の本", ""):
+            with self.assertRaises(DiskError):
+                v.rename(0, e, bad)
+        with self.assertRaises(DiskError):
+            v.rename(0, e, "LONG_F~1.TEX")
+        v.rename(0, e, "ok.txt")
+        self.assertEqual(v.find(0, "OK.TXT").short, "OK.TXT")
+        # 1 バイト目が 0xE5 になる漢字 (0x05 に置き換えて保存される)
+        ch = b"\xE5\x40".decode("cp932")
+        v.write_file(0, ch + ".TXT", b"e5")
+        self.assertEqual(v.read_file(v.find(0, ch + ".TXT")), b"e5")
+        self.assertEqual(v.check(), [])
+
+    def test_move_dir_and_loop_guard(self):
+        v = self.vol(self.fd())
+        a = v.mkdir(0, "A")
+        b = v.mkdir(a, "B")
+        c = v.mkdir(0, "C")
+        v.write_file(b, "X.TXT", b"x")
+        with self.assertRaises(DiskError):
+            v.move(v.find(0, "A"), b)
+        v.move(v.find(a, "B"), c)
+        self.assertTrue(v._inside(b, c))
+        self.assertEqual([("/".join(p)) for p, _ in v.walk(v.find(0, "C"))], ["C", "C/B", "C/B/X.TXT"])
+        self.assertEqual(v.check(), [])
+
+    def test_meta(self):
+        v = self.vol(self.fd())
+        v.write_file(0, "A.TXT", b"1", T)
+        v.set_meta(v.find(0, "A.TXT"), attr=fat.ATTR_RO | fat.ATTR_HIDDEN)
+        e = v.find(0, "A.TXT")
+        self.assertEqual((e.attr, e.mtime), (3, T))
+
+    def test_lfn_read_and_cleanup(self):
+        """Windows が付けた長い名前を読め、削除・移動・改名でゴミを残さない。"""
+        v = self.vol(self.fd())
+        v.write_file(0, "LONGNA~1.TXT", b"lfn", T)
+        raw = v.find(0, "LONGNA~1.TXT").raw
+        name = "Long name です.txt"
+        chk = 0
+        for x in raw[:11]:
+            chk = ((chk & 1) << 7 | chk >> 1) + x & 0xFF
+        u = (name + "\0").encode("utf-16-le").ljust(52, b"\xFF")
+        with v.transaction():
+            v.delete(v.find(0, "LONGNA~1.TXT"))
+            pos = v._new_slots(0, 3)
+            for k, seq in ((1, 0x42), (0, 1)):
+                w = u[k * 26:k * 26 + 26]
+                v.img.write(pos[1 - k], bytes([seq]) + w[:10] + bytes([15, 0, chk]) + w[10:22] + b"\0\0" + w[22:])
+            v.img.write(pos[2], raw[:26] + b"\0\0" + bytes(4))
+        e = v.find(0, name)
+        self.assertEqual((e.name, len(e.slots)), (name, 3))
+        d = v.mkdir(0, "D")
+        v.move(e, d)
+        self.assertEqual([x.name for x in v.list(d)], [name])
+        self.assertEqual([x.name for x in v.list(0)], ["D"])
+        v.rename(d, v.find(d, name), "S.TXT")
+        self.assertEqual([x.name for x in v.list(d)], ["S.TXT"])
+        self.assertEqual(v.check(), [])
+
+    def test_check_finds_crosslink(self):
+        v = self.vol(self.fd())
+        v.write_file(0, "A", bytes(3000))
+        v.write_file(0, "B", bytes(3000))
+        a, b = v.find(0, "A"), v.find(0, "B")
+        with v.transaction():
+            v._set(a.cluster, b.cluster)
+        self.assertTrue(any("クロスリンク" in s for s in v.serious_problems()))
+
+    def test_backup(self):
+        p = self.fd()
+        v = self.vol(p)
+        b1, b2 = v.img.backup(), v.img.backup()
+        self.assertNotEqual(b1, b2)
+        self.assertEqual(open(b1, "rb").read(), open(p, "rb").read())
+
+
+if __name__ == "__main__":
+    unittest.main()
