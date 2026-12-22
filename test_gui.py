@@ -208,10 +208,64 @@ if shot:
     w.navigate(w.mounts[0].vols[0][1], ())
     pump()
     w.grab().save(os.path.join(shot, "multi.png"))
+# ディスク一覧: 隠れたファイル一覧へ操作が届かない・ツリーから戻れる・吹き出しが出ない
+w.navigate(w.mounts[0].vols[0][1], ())
+w.view.selectAll()
+w.show_library(True)
+assert w.stack.currentIndex() == 0 and w.preview.isHidden()
+assert not any(a.isEnabled() for a in (w.a_delete, w.a_rename, w.a_cut, w.a_paste, w.a_copy, w.a_close, w.a_mkdir))
+w.tree.itemClicked.emit(w.tree.currentItem(), 0)
+assert w.stack.currentIndex() == 1 and w.a_mkdir.isEnabled() and not w.preview.isHidden()
+
+
+def tips(it):
+    return it.toolTip(0) + "".join(tips(it.child(i)) for i in range(it.childCount()))
+
+
+assert not "".join(tips(w.tree.topLevelItem(i)) for i in range(w.tree.topLevelItemCount()))
+assert w.model.data(w.model.index(0, 0), Qt.ItemDataRole.ToolTipRole) is None
 while w.mounts:
     w.close_current()
-assert w.vol is None
+assert w.vol is None and w.stack.currentIndex() == 0
+want = [x["path"] for x in w.library.items]
+assert want[0] == os.path.join(tmp, "multi.d88") and set(want) == {fd, hd, conv, os.path.join(tmp, "multi.d88")}, want
 w.close()
+
+# 再起動しても一覧が残り、そこから開ける。無いファイルは外せる
+w = disk98.MainWindow(QSettings(os.path.join(tmp, "s.ini"), QSettings.Format.IniFormat))
+w.show()
+lib = w.library
+assert [x["path"] for x in lib.items] == want and lib.items[-1]["kind"]
+os.remove(conv)
+lib.check_files()
+for _ in range(50):
+    pump(1)
+    if lib.missing:
+        break
+assert lib.missing == {conv}
+if shot:
+    pump()
+    w.grab().save(os.path.join(shot, "library.png"))
+lib.search.setText("ゲーム")
+lib._open_from_search()
+assert w.vol.mount.path == fd and "BYEMU.TXT" in names(w)
+lib.search.clear()
+w.open_library([conv])
+assert conv not in [x["path"] for x in lib.items]
+w.show_library(True)
+lib.table.clearSelection()
+next(t for t in map(lib.table.topLevelItem, range(3)) if t.text(0) == "dos.nhd").setSelected(True)
+lib.remove_selected()
+assert len(lib.items) == 2 and os.path.exists(hd)
+w.close()
+
+# 1.0 の「最近使ったディスク」を引き継ぐ
+q = QSettings(os.path.join(tmp, "old.ini"), QSettings.Format.IniFormat)
+q.setValue("recent", [fd, hd])
+w = disk98.MainWindow(q)
+assert [x["path"] for x in w.library.items] == [fd, hd]
+w.close()
+del q
 shutil.rmtree(tmp, ignore_errors=True)
 assert not os.path.exists(w.tmp)
 print("GUI テスト成功")

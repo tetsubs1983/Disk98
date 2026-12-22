@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 
 from PyQt6.QtCore import (QAbstractTableModel, QByteArray, QEvent, QFileInfo, QMimeData, QModelIndex, QPoint, QSettings,
-                          QSize, Qt, QTimer, QUrl)
+                          QSize, Qt, QTimer, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QAction, QColor, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
                          QPalette, QPixmap)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -22,7 +25,7 @@ from d98core import fat, images
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.0.1"
+APP, VERSION = "Disk98", "1.1.0"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -187,8 +190,6 @@ class FileModel(QAbstractTableModel):
             return self.icon(e)
         if role == Qt.ItemDataRole.TextAlignmentRole and c == 1:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        if role == Qt.ItemDataRole.ToolTipRole and e.name != e.short:
-            return f"{e.name}\n(DOS での名前: {e.short})"
         if role == Qt.ItemDataRole.ForegroundRole and e.attr & 6:
             c = QApplication.palette().color(QPalette.ColorRole.Text)
             c.setAlpha(140)
@@ -373,6 +374,191 @@ class NewDiskDialog(QDialog):
 
 
 # --------------------------------------------------------------------------
+# ディスク一覧 (開いたことのあるイメージ)
+# --------------------------------------------------------------------------
+class SortItem(QTreeWidgetItem):
+    def __lt__(self, other):
+        c = self.treeWidget().sortColumn()
+        return self.text(c).casefold() < other.text(c).casefold()
+
+
+class LibraryTable(QTreeWidget):
+    activated_paths = pyqtSignal()
+    remove_paths = pyqtSignal()
+
+    def keyPressEvent(self, ev):
+        if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.activated_paths.emit()
+        elif ev.key() == Qt.Key.Key_Delete:
+            self.remove_paths.emit()
+        else:
+            super().keyPressEvent(ev)
+
+
+class Library(QWidget):
+    """一度開いたイメージを覚えておき、選ぶだけで開けるようにする。"""
+    LIMIT = 300
+    open_requested = pyqtSignal(list)
+    checked = pyqtSignal(int, list)
+
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg, self.missing, self.gen = cfg, set(), 0
+        self.items = self._load()
+        title = QLabel("ディスク一覧")
+        f = title.font()
+        f.setPointSize(f.pointSize() + 5)
+        title.setFont(f)
+        self.hint = QLabel("一度開いたディスクはここに残ります。ダブルクリックで開けます。\n"
+                           "新しいディスクは、ここへドロップするか「開く」で選んでください。")
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("名前やフォルダーで絞り込む")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        t = self.table = LibraryTable()
+        t.setHeaderLabels(["名前", "形式", "フォルダー", "最後に開いた日時"])
+        t.setRootIsDecorated(False)
+        t.setUniformRowHeights(True)
+        t.setAlternatingRowColors(True)
+        t.setAllColumnsShowFocus(True)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        t.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        t.setSortingEnabled(True)
+        t.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+        h = t.header()
+        h.setStretchLastSection(False)
+        h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for c, w in ((0, 210), (1, 120), (3, 140)):
+            h.resizeSection(c, w)
+        t.itemDoubleClicked.connect(lambda *_: self.open_selected())
+        t.activated_paths.connect(self.open_selected)
+        t.remove_paths.connect(self.remove_selected)
+        t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        t.customContextMenuRequested.connect(self._menu)
+        self.search.returnPressed.connect(self._open_from_search)
+        lay = QVBoxLayout(self)
+        for x in (title, self.hint, self.search, t):
+            lay.addWidget(x)
+        self.checked.connect(self._mark_missing)
+        self.fill()
+
+    def _load(self):
+        try:
+            rows = json.loads(self.cfg.value("library", "") or "null")
+            if isinstance(rows, list):
+                return [{k: str(x.get(k, "")) for k in ("path", "kind", "last")}
+                        for x in rows if isinstance(x, dict) and x.get("path")]
+        except (ValueError, TypeError):
+            pass
+        old = self.cfg.value("recent", []) or []        # 1.0 の「最近使ったディスク」を引き継ぐ
+        return [{"path": p, "kind": "", "last": ""} for p in ([old] if isinstance(old, str) else old)]
+
+    def _save(self):
+        self.cfg.setValue("library", json.dumps(self.items, ensure_ascii=False))
+
+    def add(self, path, kind):
+        key = os.path.normcase(path)
+        self.items = [x for x in self.items if os.path.normcase(x["path"]) != key]
+        self.items.insert(0, {"path": path, "kind": kind, "last": datetime.now().strftime("%Y/%m/%d %H:%M")})
+        del self.items[self.LIMIT:]
+        self._save()
+        self.missing.discard(path)
+        self.fill()
+
+    def remove(self, paths):
+        self.items = [x for x in self.items if x["path"] not in paths]
+        self._save()
+        self.fill()
+
+    def fill(self):
+        t = self.table
+        keep = set(self.selected())
+        t.setSortingEnabled(False)
+        t.clear()
+        for x in self.items:
+            folder, name = os.path.split(x["path"])
+            it = SortItem(t, [name, x["kind"], folder, x["last"]])
+            it.setData(0, Qt.ItemDataRole.UserRole, x["path"])
+            ext = os.path.splitext(name)[1].lower()[1:]
+            it.setIcon(0, glyph(0xEDA2 if ext in images.HD_EXTS else 0xE74E))
+            it.setSelected(x["path"] in keep)
+        t.setSortingEnabled(True)
+        self._paint_missing()
+        self._filter()
+
+    def _filter(self):
+        words = self.search.text().casefold().split()
+        for i in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(i)
+            p = it.data(0, Qt.ItemDataRole.UserRole).casefold()
+            it.setHidden(not all(w in p for w in words))
+
+    def check_files(self):
+        """無くなったファイルを調べる。切断中のドライブで画面が止まらないよう別スレッドで行う。"""
+        self.gen += 1
+        gen, paths = self.gen, [x["path"] for x in self.items]
+
+        def work():
+            gone = [p for p in paths if not os.path.isfile(p)]
+            try:
+                self.checked.emit(gen, gone)
+            except RuntimeError:
+                pass                    # 調べている間に終了した
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mark_missing(self, gen, gone):
+        if gen == self.gen:
+            self.missing = set(gone)
+            self._paint_missing()
+
+    def _paint_missing(self):
+        pal = self.palette()
+        for i in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(i)
+            p = it.data(0, Qt.ItemDataRole.UserRole)
+            gone = p in self.missing
+            for c in range(4):
+                it.setForeground(c, pal.color(QPalette.ColorGroup.Disabled if gone else QPalette.ColorGroup.Active,
+                                              QPalette.ColorRole.Text))
+            it.setText(0, os.path.basename(p) + ("  (見つかりません)" if gone else ""))
+
+    def selected(self):
+        return [it.data(0, Qt.ItemDataRole.UserRole) for it in self.table.selectedItems() if not it.isHidden()]
+
+    def _open_from_search(self):
+        rows = [self.table.topLevelItem(i) for i in range(self.table.topLevelItemCount())]
+        rows = [it for it in rows if not it.isHidden()]
+        if len(rows) == 1:
+            self.open_requested.emit([rows[0].data(0, Qt.ItemDataRole.UserRole)])
+        elif rows:
+            self.table.setCurrentItem(rows[0])
+            self.table.setFocus()
+
+    def open_selected(self):
+        if p := self.selected():
+            self.open_requested.emit(p)
+
+    def remove_selected(self):
+        if p := self.selected():
+            self.remove(p)
+
+    def reveal(self, path):
+        subprocess.Popen(f'explorer /select,"{path}"')
+
+    def _menu(self, pos):
+        sel = self.selected()
+        if not sel:
+            return
+        m = QMenu(self)
+        m.addAction("開く", self.open_selected)
+        a = m.addAction("エクスプローラーで場所を開く", lambda: self.reveal(sel[0]))
+        a.setEnabled(len(sel) == 1 and sel[0] not in self.missing)
+        m.addSeparator()
+        m.addAction("一覧から外す (ファイルは消しません)", self.remove_selected)
+        m.exec(self.table.viewport().mapToGlobal(pos))
+
+
+# --------------------------------------------------------------------------
 # メインウィンドウ
 # --------------------------------------------------------------------------
 class MainWindow(QMainWindow):
@@ -383,13 +569,14 @@ class MainWindow(QMainWindow):
         self.vol: Volume | None = None
         self.path: tuple[str, ...] = ()
         self.hist, self.hpos, self.busy = [], -1, False
+        self.lib_on = True               # ディスク一覧を表示しているか
         self.clip = None                 # (Volume, パス, 短い名前の一覧, 切り取りか, 目印)
         self.tmp = tempfile.mkdtemp(prefix="disk98-")
         self.setWindowIcon(QIcon(resource("Disk98.ico")))
         self.setAcceptDrops(True)
         self._build_ui()
         self._build_actions()
-        self.update_state()
+        self.show_library(True)
 
     # ---- 画面 ----
     def _build_ui(self):
@@ -409,12 +596,11 @@ class MainWindow(QMainWindow):
         self.view.doubleClicked.connect(lambda i: self.open_selected())
         self.view.customContextMenuRequested.connect(self._view_menu)
         self.view.selectionModel().selectionChanged.connect(lambda *_: self.on_selection())
-        self.hint = QLabel("ここへ PC-98 のディスクイメージをドロップするか、\n「開く」で選んでください\n\n"
-                           "D88 / FDI / HDM / XDF / NFD / FDD / DCP / DIM\nHDI / NHD / THD / HDD / SLH / VHD など")
-        self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hint.setWordWrap(True)
+        self.library = Library(self.cfg)
+        self.library.open_requested.connect(self.open_library)
+        self.tree.itemClicked.connect(self._tree_clicked)
         self.stack = QStackedWidget()
-        self.stack.addWidget(self.hint)
+        self.stack.addWidget(self.library)
         self.stack.addWidget(self.view)
         self.preview = Preview()
         self.split = QSplitter()
@@ -444,6 +630,8 @@ class MainWindow(QMainWindow):
         A = self._act
         self.a_new = A("新規ディスク...", self.new_disk, 0xE710, "Ctrl+N")
         self.a_open = A("開く...", self.open_dialog, 0xE8E5, "Ctrl+O")
+        self.a_lib = A("ディスク一覧", self.toggle_library, 0xE8F1, "Ctrl+L", "開いたことのあるディスクの一覧 (Ctrl+L)")
+        self.a_lib.setCheckable(True)
         self.a_conv = A("別の形式で保存...", self.convert, 0xE792, "Ctrl+Shift+S")
         self.a_close = A("このディスクを閉じる", self.close_current, 0xE8BB, "Ctrl+W")
         self.a_back = A("戻る", lambda: self.go_hist(-1), 0xE72B, "Alt+Left")
@@ -481,7 +669,7 @@ class MainWindow(QMainWindow):
         self.m_recent.aboutToShow.connect(self._fill_recent)
         mb = self.menuBar()
         for title, items in (
-                ("ファイル(&F)", (self.a_new, self.a_open, self.m_recent, None, self.a_conv, self.a_close, None, a_quit)),
+                ("ファイル(&F)", (self.a_new, self.a_open, self.a_lib, self.m_recent, None, self.a_conv, self.a_close, None, a_quit)),
                 ("編集(&E)", (self.a_import, self.a_importd, self.a_export, None, self.a_cut, self.a_copy, self.a_paste,
                             self.a_all, None, self.a_mkdir, self.a_rename, self.a_delete, self.m_attr)),
                 ("表示(&V)", (self.a_back, self.a_fwd, self.a_up, self.a_reload, None, self.a_prev)),
@@ -502,19 +690,18 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.addr)
         tb.addActions([self.a_reload])
         tb.addSeparator()
-        for a in (self.a_open, self.a_new):
+        for a in (self.a_lib, self.a_open, self.a_new):
             tb.addAction(a)
         tb.addSeparator()
         for a in (self.a_import, self.a_export, self.a_mkdir, self.a_rename, self.a_delete):
             tb.addAction(a)
         tb.addSeparator()
         tb.addAction(self.a_prev)
-        for a in (self.a_open, self.a_import, self.a_export):
+        for a in (self.a_lib, self.a_open, self.a_import, self.a_export):
             tb.widgetForAction(a).setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             a.setIconText(a.text().replace("...", ""))
         on = self.cfg.value("preview", True, bool)
         self.a_prev.setChecked(on)
-        self.preview.setVisible(on)
         self._paint_icons()
         if g := self.cfg.value("geometry"):
             self.restoreGeometry(g)
@@ -531,17 +718,22 @@ class MainWindow(QMainWindow):
         super().changeEvent(ev)
         if ev.type() == QEvent.Type.PaletteChange and hasattr(self, "a_prev"):
             self._paint_icons()
+            self.library.fill()
             self._rebuild_tree()
         elif ev.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             QTimer.singleShot(0, self.detect_changes)
 
     def update_state(self):
-        v, sel = self.vol, self.selected()
+        # 一覧の表示中は、隠れているファイル一覧に対する操作をすべて無効にする
+        lib = self.lib_on or not self.vol
+        v, sel = (None, []) if lib else (self.vol, self.selected())
+        self.a_lib.setChecked(lib)
+        self.a_lib.setEnabled(bool(self.vol))
         writable = bool(v) and not v.img.readonly_reason
         self.stack.setCurrentIndex(1 if v else 0)
         for a in (self.a_reload, self.a_export, self.a_check, self.a_all, self.a_conv):
             a.setEnabled(bool(v))
-        cur = self._current_mount()
+        cur = None if lib else self._current_mount()
         self.a_close.setEnabled(bool(cur))
         self.a_conv.setEnabled(bool(cur))
         for a in (self.a_import, self.a_importd, self.a_mkdir, self.a_paste):
@@ -551,8 +743,8 @@ class MainWindow(QMainWindow):
         self.a_rename.setEnabled(writable and len(sel) == 1)
         self.m_attr.setEnabled(writable and bool(sel))
         self.a_copy.setEnabled(bool(sel))
-        self.a_back.setEnabled(self.hpos > 0)
-        self.a_fwd.setEnabled(self.hpos + 1 < len(self.hist))
+        self.a_back.setEnabled(not lib and self.hpos > 0)
+        self.a_fwd.setEnabled(not lib and self.hpos + 1 < len(self.hist))
         self.a_up.setEnabled(bool(v and self.path))
         self.a_unprotect.setEnabled(bool(v) and hasattr(v.img, "protect"))
         self.space.setVisible(bool(v))
@@ -653,8 +845,7 @@ class MainWindow(QMainWindow):
                 continue
             self.mounts.append(m)
             self.cfg.setValue("dir", os.path.dirname(p))
-            rec = [p] + [r for r in self._recent() if os.path.normcase(r) != os.path.normcase(p)]
-            self.cfg.setValue("recent", rec[:12])
+            self.library.add(p, m.disks[0].kind)
             self._rebuild_tree()
             self._show_mount(m)
 
@@ -663,13 +854,37 @@ class MainWindow(QMainWindow):
             self.navigate(m.vols[0][1], ())
 
     def _recent(self):
-        r = self.cfg.value("recent", []) or []
-        return [r] if isinstance(r, str) else list(r)
+        return [x["path"] for x in self.library.items[:12]]
+
+    def open_library(self, paths):
+        """一覧から開く。無くなっているファイルは、一覧から外すかを尋ねる。"""
+        gone = [p for p in paths if not os.path.isfile(p)]
+        if gone and self.ask("次のファイルが見つかりません。移動・削除されたか、ドライブがつながっていません。\n\n"
+                             + "\n".join(gone[:10]) + ("\n…" if len(gone) > 10 else "") + "\n\n一覧から外しますか?",
+                             "一覧から外す", "残しておく"):
+            self.library.remove(gone)
+        self.open_paths([p for p in paths if p not in gone])
+
+    def toggle_library(self):
+        self.show_library(not self.lib_on)
+
+    def show_library(self, on):
+        self.lib_on = on
+        if on:
+            self.library.check_files()
+            self.library.table.setFocus()
+        self.on_selection()
+
+    def _tree_clicked(self, it, _col):
+        """選択済みの項目をクリックしたときも、一覧からファイル表示へ戻る。"""
+        d = it.data(0, Qt.ItemDataRole.UserRole)
+        if self.lib_on and d and d[0]:
+            self.navigate(*d)
 
     def _fill_recent(self):
         self.m_recent.clear()
         for p in self._recent():
-            self.m_recent.addAction(p, lambda p=p: self.open_paths([p]))
+            self.m_recent.addAction(p, lambda p=p: self.open_library([p]))
         if not self.m_recent.actions():
             self.m_recent.addAction("(なし)").setEnabled(False)
 
@@ -699,6 +914,8 @@ class MainWindow(QMainWindow):
         self._rebuild_tree()
         if not self.vol and self.mounts:
             self._show_mount(self.mounts[-1])
+        elif not self.vol:
+            self.show_library(True)
         self.update_state()
 
     def _remount(self, m):
@@ -780,9 +997,7 @@ class MainWindow(QMainWindow):
                     it.setExpanded((id(v), ()) in opened)
                 for _, text, why in m.errors:
                     it = self._node(top, f"{text} (表示できません)", glyph(0xE783), (None, why))
-                    it.setToolTip(0, why)
-                    it.setDisabled(True)
-            top.setToolTip(0, m.path)
+                    it.setForeground(0, self.palette().color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
             top.setExpanded(True)
         self.tree.blockSignals(False)
         self._sync_tree()
@@ -811,8 +1026,11 @@ class MainWindow(QMainWindow):
 
     def _tree_selected(self, it, _old):
         d = it.data(0, Qt.ItemDataRole.UserRole) if it else None
-        if d and d[0] and (d[0] is not self.vol or d[1] != self.path):
+        if d and d[0]:
             self.navigate(*d)
+        elif d and it.parent():
+            self.flash(d[1].replace("\n", " "))        # 表示できないディスク・区画の理由
+            self.update_state()
         else:
             self.update_state()
 
@@ -864,7 +1082,7 @@ class MainWindow(QMainWindow):
             if record:
                 self.hist = self.hist[:self.hpos + 1] + [(v, path)]
                 self.hpos = len(self.hist) - 1
-        self.vol, self.path = v, path
+        self.vol, self.path, self.lib_on = v, path, False
         self.refresh()
         self._sync_tree()
 
@@ -932,6 +1150,7 @@ class MainWindow(QMainWindow):
 
     def on_selection(self):
         self.update_state()
+        self.preview.setVisible(self.a_prev.isChecked() and self.stack.currentIndex() == 1)
         if self.preview.isHidden():
             return
         sel = self.selected()
@@ -951,14 +1170,12 @@ class MainWindow(QMainWindow):
         sel = self.selected()
         if len(sel) == 1 and sel[0].is_dir:
             self.navigate(self.vol, self.path + (sel[0].name,))
-        elif sel and self.preview.isHidden():
+        elif sel and not self.a_prev.isChecked():
             self.a_prev.setChecked(True)
             self.toggle_preview()
 
     def toggle_preview(self):
-        on = self.a_prev.isChecked()
-        self.preview.setVisible(on)
-        self.cfg.setValue("preview", on)
+        self.cfg.setValue("preview", self.a_prev.isChecked())
         self.on_selection()
 
     def toggle_backup(self):
@@ -1499,6 +1716,7 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         if it:
             self.tree.setCurrentItem(it)
+            self._tree_clicked(it, 0)
             for a in (self.a_import, self.a_export, None, self.a_check, self.a_unprotect, self.a_conv, None, self.a_close):
                 m.addSeparator() if a is None else m.addAction(a)
         else:
