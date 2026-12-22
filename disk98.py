@@ -25,7 +25,7 @@ from d98core import fat, images, repair
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.2.0"
+APP, VERSION = "Disk98", "1.3.0"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -224,7 +224,7 @@ class FileView(QTreeView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
 
     def startDrag(self, actions):
-        self.win.start_drag(self)
+        self.win.start_drag(self, self.win.vol, self.win.path, self.win.selected())
 
     def _folder_at(self, pos):
         i = self.indexAt(pos)
@@ -258,27 +258,95 @@ class FileView(QTreeView):
 
 
 class DiskTree(QTreeWidget):
+    """左のツリー。クリックは離したときに確定し、ドラッグ中は右側の表示を変えない。"""
+
     def __init__(self, win):
         super().__init__()
         self.win = win
+        self.pressing, self.dragged, self.before, self.hover = False, False, None, None
         self.setHeaderHidden(True)
+        self.setDragEnabled(True)
         self.setAcceptDrops(True)
+        self.setAutoScroll(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.opener = QTimer(self)
+        self.opener.setSingleShot(True)
+        self.opener.setInterval(700)
+        self.opener.timeout.connect(self._open_hover)
 
-    def dragEnterEvent(self, ev):
-        self.dragMoveEvent(ev)
+    # ---- 引き出す ----
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.pressing, self.before = True, self.currentItem()
+        self.dragged = False
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if not (self.dragged and ev.buttons()):     # ドラッグの直後に残った動きで選択を変えない
+            super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        was, self.pressing = self.pressing, False
+        if was and self.currentItem() is not self.before:
+            self.win._tree_selected(self.currentItem(), None)
+        self.before = None
+        super().mouseReleaseEvent(ev)
+
+    def startDrag(self, actions):
+        it = self.currentItem()
+        d = it.data(0, Qt.ItemDataRole.UserRole) if it else None
+        try:
+            if d and d[0]:
+                self.win.drag_from_tree(self, *d)
+        finally:
+            self.pressing, self.dragged, self.before = False, True, None
+            self.win._sync_tree()           # 選択を、右側に表示中の場所へ戻す
+
+    # ---- 受け取る ----
+    def _set_hover(self, it):
+        if it is self.hover:
+            return
+        try:
+            if self.hover:
+                self.hover.setData(0, Qt.ItemDataRole.BackgroundRole, None)
+        except RuntimeError:
+            pass                            # ツリーが作り直されて項目が消えていた
+        self.hover = it
+        if it:
+            c = QColor(self.palette().color(QPalette.ColorRole.Highlight))
+            c.setAlpha(110)
+            it.setBackground(0, c)
+            self.opener.start()
+        else:
+            self.opener.stop()
+
+    def _open_hover(self):
+        try:
+            if self.hover:
+                self.hover.setExpanded(True)
+        except RuntimeError:
+            self.hover = None
 
     def _target(self, ev):
         it = self.itemAt(ev.position().toPoint())
         d = it.data(0, Qt.ItemDataRole.UserRole) if it else None
-        return d if d and d[0] else None
+        return (it, d) if d and d[0] else (None, None)
+
+    def dragEnterEvent(self, ev):
+        self.dragMoveEvent(ev)
 
     def dragMoveEvent(self, ev):
-        t = self._target(ev)
-        self.win.accept_drag(ev, t[0] if t else None)
+        super().dragMoveEvent(ev)           # 端での自動スクロールだけ借りる
+        it, t = self._target(ev)
+        self._set_hover(it if self.win.accept_drag(ev, *(t if t else (None, None))) else None)
+
+    def dragLeaveEvent(self, ev):
+        self._set_hover(None)
+        super().dragLeaveEvent(ev)
 
     def dropEvent(self, ev):
-        t = self._target(ev)
+        _, t = self._target(ev)
+        self._set_hover(None)
         self.win.handle_drop(ev, *(t if t else (None, ())))
 
 
@@ -1132,6 +1200,8 @@ class MainWindow(QMainWindow):
                 it.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)
 
     def _tree_selected(self, it, _old):
+        if self.tree.pressing:
+            return                          # 離したときに確定する (ドラッグかもしれない)
         d = it.data(0, Qt.ItemDataRole.UserRole) if it else None
         if d and d[0]:
             self.navigate(*d)
@@ -1492,49 +1562,107 @@ class MainWindow(QMainWindow):
         if self.guard(work):
             self.flash(f"{len(items)} 個の項目を {d} へ取り出しました")
 
-    def _mime(self, cut=False):
-        """選択項目を一時フォルダへ書き出し、エクスプローラーへ渡せるデータにする。"""
-        v, items = self.vol, self.selected()
-        if not items:
-            return None
+    def _prepare(self, v, path, items, folder=None):
+        """項目を一時フォルダへ書き出し、そのパスの一覧を返す。folder を渡すと、その名前のフォルダにまとめる。
+
+        同じ内容なら前回の結果を使い回す (大きなフォルダのドラッグをやり直したときに待たせない)。
+        """
+        key = (v, path, tuple(e.raw for e in items), folder, images._signature(v.mount.path))
+        if self.prepared and self.prepared[0] == key and all(os.path.exists(p) for p in self.prepared[1]):
+            return self.prepared[1]
         box = []
 
         def work():
             dlg, step = self.progress("準備しています", self._total(v, items))
             try:
-                box.append(self.extract(v, items, tempfile.mkdtemp(dir=self.tmp), step))
+                dst = tempfile.mkdtemp(dir=self.tmp)
+                if folder is None:
+                    box.append(self.extract(v, items, dst, step))
+                else:
+                    dst = os.path.join(dst, safe_name(folder))
+                    os.mkdir(dst)
+                    self.extract(v, items, dst, step)
+                    box.append([dst])
             finally:
                 dlg.close()
                 dlg.deleteLater()
         if not self.guard(work):
             return None
+        self.prepared = key, box[0]
+        return box[0]
+
+    prepared = None
+
+    def _mime(self, cut=False, v=None, path=None, items=None, folder=None):
+        """項目を、エクスプローラーへもアプリ内へも渡せるデータにする。既定は一覧で選択中のもの。"""
+        if v is None:
+            v, path, items = self.vol, self.path, self.selected()
+        if not items and folder is None:
+            return None
+        files = self._prepare(v, path, items, folder)
+        if files is None:
+            return None
         token = f"{os.getpid()}-{time.time_ns()}"
         md = QMimeData()
-        md.setUrls([QUrl.fromLocalFile(p) for p in box[0]])
+        md.setUrls([QUrl.fromLocalFile(p) for p in files])
         md.setData(MIME, QByteArray(token.encode()))
-        return md, (v, self.path, [e.short for e in items], cut, token)
+        # ディスク全体 (folder あり) は動かせないので、名前の一覧を None にして区別する
+        return md, (v, path, None if folder is not None else [e.short for e in items], cut, token)
 
     def _internal(self, md, src):
         return bool(src) and md.hasFormat(MIME) and bytes(md.data(MIME)).decode("ascii", "replace") == src[4]
 
     # ---- ドラッグ&ドロップ ----
-    def start_drag(self, widget):
-        r = self._mime()
+    def drag_from_tree(self, tree, v, path):
+        """ツリーのフォルダ、またはディスク全体を引き出す。"""
+        box = []
+
+        def look():
+            if path:
+                e = v.find(self.resolve(v, path[:-1]), path[-1])
+                if not e:
+                    raise DiskError("フォルダーが見つかりません")
+                box.append(((path[:-1]), [e], None))
+            else:
+                name = os.path.splitext(os.path.basename(v.mount.path))[0]
+                if len(v.mount.vols) > 1:
+                    k = next(i for i, (_, x) in enumerate(v.mount.vols) if x is v)
+                    name += f"_{k + 1}"
+                box.append(((), v.list(0), name))
+        if self.guard(look):
+            self.start_drag(tree, v, *box[0])
+
+    @staticmethod
+    def _button_down():
+        if sys.platform != "win32":
+            return True
+        import ctypes
+        key = ctypes.windll.user32.GetAsyncKeyState
+        return bool((key(1) | key(2)) & 0x8000)
+
+    def start_drag(self, widget, v, path, items, folder=None):
+        r = self._mime(False, v, path, items, folder)
         if not r:
+            return
+        if not self._button_down():
+            # 準備中にボタンが離された。このまま始めると、今カーソルがある場所へ落ちてしまう
+            self.flash("取り出す準備ができました。もう一度ドラッグしてください")
             return
         md, self.drag_src = r
         d = QDrag(widget)
         d.setMimeData(md)
-        items = self.selected()
-        d.setPixmap(self.model.icon(items[0]).pixmap(32, 32))
+        d.setPixmap((self.model.icon(items[0]) if folder is None else
+                     glyph(0xE74E if v.img.is_floppy else 0xEDA2)).pixmap(32, 32))
         A = Qt.DropAction
-        writable = not self.vol.img.readonly_reason
-        d.exec(A.CopyAction | A.MoveAction if writable else A.CopyAction, A.CopyAction)
-        self.drag_src = None
+        movable = folder is None and not v.img.readonly_reason
+        try:
+            d.exec(A.CopyAction | A.MoveAction if movable else A.CopyAction, A.CopyAction)
+        finally:
+            self.drag_src = None
 
     drag_src = None
 
-    def accept_drag(self, ev, v):
+    def accept_drag(self, ev, v, path=None):
         md = ev.mimeData()
         if not md.hasUrls():
             ev.ignore()
@@ -1542,15 +1670,30 @@ class MainWindow(QMainWindow):
         src = self.drag_src
         same = self._internal(md, src) and src[0] is v
         ctrl = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
-        if self._internal(md, src) and v is None:
-            ev.ignore()
-            return False
+        if self._internal(md, src):
+            whole = src[2] is None
+            # 落とせない場所: 空いている所 / ディスク全体を自分自身へ / フォルダを自分自身やその中へ
+            inside = same and not whole and path is not None and any(
+                path[:len(src[1]) + 1] == src[1] + (n,) for n in self._src_names(src))
+            if v is None or (same and whole) or inside:
+                ev.ignore()
+                return False
         ev.setDropAction(Qt.DropAction.MoveAction if same and not ctrl else Qt.DropAction.CopyAction)
         ev.accept()
         return True
 
+    @staticmethod
+    def _src_names(src):
+        """ドラッグ中の項目の表示名 (ツリーの位置は表示名で表しているため)。"""
+        v, path, names = src[:3]
+        try:
+            d = MainWindow.resolve(v, path)
+            return [e.name for e in v.list(d) if e.short in names]
+        except DiskError:
+            return []
+
     def handle_drop(self, ev, v, path):
-        if not self.accept_drag(ev, v):
+        if not self.accept_drag(ev, v, path):
             return
         md, src = ev.mimeData(), self.drag_src
         files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
@@ -1611,8 +1754,14 @@ class MainWindow(QMainWindow):
                     if e.is_dir and e.cluster == d:
                         continue
                     v.move(e, d)
+        # 表示中のフォルダ自体が動いた場合は、移った先を開き直す
+        moved = [(spath + (n,), path + (n,)) for n in self._src_names(src)]
+        here = self.path if self.vol is v else ()
         if self.guard(work):
-            self.after_write(names if self.path == path else ())
+            for a, b in moved:
+                if here[:len(a)] == a:
+                    self.path = b + here[len(a):]
+            self.after_write(names if self.vol is v and self.path == path else ())
         else:
             self.refresh()
 

@@ -160,6 +160,108 @@ drop(md2, "NEWDIR")
 w.drag_src = None
 assert "README.DOC" not in names(w) and fdvol.find(w.resolve(fdvol, ("NEWDIR",)), "README.DOC")
 
+# ツリーからのドラッグ: 実際のマウス操作で始め、OS のドラッグだけ差し替える
+from PyQt6.QtCore import QPoint
+from PyQt6.QtTest import QTest
+
+started, held = [], [True]
+
+
+class FakeDrag:
+    def __init__(self, src): pass
+    def setMimeData(self, m): self.md = m
+    def setPixmap(self, p): assert not p.isNull()
+    def exec(self, actions, default): started.append((self.md, w.drag_src, actions, w.path)) or on_drag(self.md)
+
+
+on_drag = lambda md: None
+disk98.QDrag = FakeDrag
+disk98.MainWindow._button_down = staticmethod(lambda: held[0])
+
+
+def tree_drag(v, path):
+    it = w._find_item(v, path)
+    w.tree.scrollToItem(it)
+    pump()
+    vp, c = w.tree.viewport(), w.tree.visualItemRect(it).center()
+    QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, c)
+    for k in (4, 12, 25):
+        e = disk98.QEvent
+        from PyQt6.QtGui import QMouseEvent
+        pos = QPointF(c + QPoint(k, 0))
+        QApplication.sendEvent(vp, QMouseEvent(e.Type.MouseMove, pos, QPointF(vp.mapToGlobal(pos.toPoint())),
+                                               Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+                                               Qt.KeyboardModifier.NoModifier))
+    QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, c + QPoint(25, 0))
+    pump()
+
+
+def tree_drop(md, v, path):
+    """ツリーの項目の上へ落とす。受け付けたかを返す。"""
+    it = w._find_item(v, path)
+    w.tree.scrollToItem(it)
+    pump()
+    A = Qt.DropAction
+    ev = QDropEvent(QPointF(w.tree.visualItemRect(it).center()), A.CopyAction | A.MoveAction, md,
+                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    ev.setAccepted(False)
+    w.tree.dropEvent(ev)
+    return ev.isAccepted()
+
+
+w.navigate(fdvol, ("NEWDIR",))
+tree_drag(fdvol, ("DATA",))
+assert len(started) == 1 and started[0][3] == ("NEWDIR",) and w.path == ("NEWDIR",)     # 右側の表示は変わらない
+assert w.tree.currentItem() is w._find_item(fdvol, ("NEWDIR",))
+got = started[0][0].urls()[0].toLocalFile()
+assert os.path.basename(got) == "DATA" and os.path.getsize(os.path.join(got, "SUB", "A.BIN")) == 3000
+assert started[0][2] & Qt.DropAction.MoveAction
+# ディスク全体 = イメージ名のフォルダにまとまる。複写だけ
+tree_drag(hdvol, ())
+got = started[1][0].urls()[0].toLocalFile()
+assert os.path.basename(got) == "dos" and os.listdir(got) == ["DATA"] and started[1][2] == Qt.DropAction.CopyAction
+# 準備中にボタンを離したら始めない。やり直しでは準備済みのものを使う
+held[0] = False
+tree_drag(fdvol, ("DATA",))
+assert len(started) == 2
+kept = w.prepared[1]
+held[0] = True
+tree_drag(fdvol, ("DATA",))
+assert len(started) == 3 and w.prepared[1] is kept
+# ふつうのクリックは、離したときに移動する
+it = w._find_item(fdvol, ("DATA",))
+c = w.tree.visualItemRect(it).center()
+QTest.mousePress(w.tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, c)
+assert w.path == ("NEWDIR",)
+QTest.mouseRelease(w.tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, c)
+assert w.path == ("DATA",)
+# ツリーの中での移動。表示中のフォルダが動いたら付いていく。自分の中へは落とせない
+res = []
+on_drag = lambda md: res.append(tree_drop(md, fdvol, ("DATA", "SUB")))
+tree_drag(fdvol, ("DATA",))
+assert res == [False] and w.path == ("DATA",)
+on_drag = lambda md: res.append(tree_drop(md, fdvol, ("NEWDIR",)))
+tree_drag(fdvol, ("DATA",))
+assert res == [False, True] and w.path == ("NEWDIR", "DATA"), (res, w.path)
+on_drag = lambda md: res.append(tree_drop(md, fdvol, ()))
+tree_drag(fdvol, ("NEWDIR", "DATA"))
+assert res[-1] and w.path == ("DATA",)
+# 別のディスクへは複写。ディスク全体を自分自身へは落とせない
+on_drag = lambda md: res.append(tree_drop(md, hdvol, ("DATA",)))
+tree_drag(fdvol, ("NEWDIR",))
+assert res[-1] and hdvol.find(w.resolve(hdvol, ("DATA",)), "NEWDIR") and fdvol.find(0, "NEWDIR")
+on_drag = lambda md: res.append(tree_drop(md, fdvol, ("NEWDIR",)))
+tree_drag(fdvol, ())
+assert not res[-1]
+# Windows からツリーのフォルダへ
+md = QMimeData()
+md.setUrls([QUrl.fromLocalFile(put("drop/D2.TXT", b"d2"))])
+assert tree_drop(md, fdvol, ("DATA", "SUB"))
+pump()
+assert fdvol.find(w.resolve(fdvol, ("DATA", "SUB")), "D2.TXT")
+assert fdvol.check() == [] and hdvol.check() == []
+w.navigate(fdvol, ())
+
 # 取り出し
 out = os.path.join(tmp, "out")
 os.mkdir(out)
