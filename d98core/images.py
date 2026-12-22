@@ -643,6 +643,8 @@ def _open_hd(path, ext, head, size):
         if not 32 <= hs <= 1 << 20:
             raise DiskError("HDI のヘッダが正しくありません")
         return HardImage(path, "HDI (Anex86)", hs, cyls, heads, spt, ss)
+    if ext in ("nhd", "slh"):
+        raise DiskError(f"{ext.upper()} のヘッダが正しくありません")
     return None
 
 

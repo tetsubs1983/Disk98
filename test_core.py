@@ -10,7 +10,7 @@ import threading
 import unittest
 from datetime import datetime
 
-from d98core import fat, images
+from d98core import fat, images, repair
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
@@ -584,6 +584,186 @@ class Behaviour(Base):
         b1, b2 = v.img.backup(), v.img.backup()
         self.assertNotEqual(b1, b2)
         self.assertEqual(open(b1, "rb").read(), open(p, "rb").read())
+
+
+class Repair(Base):
+    GEO = (77, 2, 8, 1024)
+
+    def filled_fd(self):
+        p = self.put("src.hdm", format_floppy(self.GEO))
+        v = self.vol(p)
+        self.want = {"/A.TXT": b"hello" * 999, "/D": None, "/D/B.BIN": bytes(range(256)) * 40}
+        v.write_file(0, "A.TXT", self.want["/A.TXT"])
+        v.write_file(v.mkdir(0, "D"), "B.BIN", self.want["/D/B.BIN"])
+        with open(p, "rb") as f:
+            return f.read()
+
+    def slurp(self, p):
+        with open(p, "rb") as f:
+            return f.read()
+
+    def fix(self, name, data, in_place=False):
+        """診断 → 修復。診断とコピー修復で元のファイルが変わらないことも見る。"""
+        p = self.put(name, data)
+        sig = images._signature(p)
+        d = repair.diagnose(p)
+        self.assertTrue(d and d.fixes, d and d.reason)
+        self.assertEqual(self.slurp(p), data)
+        out, bak = repair.apply_fix(p, d.fixes[0], in_place, sig)
+        if not in_place:
+            self.assertNotEqual(out, p)
+            self.assertEqual(self.slurp(p), data)
+        elif not d.fixes[0].blank:
+            self.assertEqual(self.slurp(bak), data)
+        self.assertIsNone(repair.diagnose(out))
+        return out, d
+
+    def files(self, p):
+        v = self.vol(p)
+        return ref_tree(v.img.read(0, v.img.size), v.off, v.bits)
+
+    def test_blank_hard(self):
+        for geo in ((640, 8, 32, 512), (7695, 8, 17, 512), (60, 8, 17, 512), (300, 8, 17, 512)):
+            for boot in (b"", b"\x33\xC0\xCB"):
+                with self.subTest(str(geo) + str(boot)):
+                    size = geo[0] * geo[1] * geo[2] * geo[3]
+                    p = os.path.join(self.tmp.name, "blank.nhd")
+                    with open(p, "wb") as f:
+                        f.write(nhd(boot, *geo))
+                        f.truncate(512 + size)
+                    d = repair.diagnose(p)
+                    out, bak = repair.apply_fix(p, d.fixes[0], True)
+                    self.assertEqual((out, bak, os.path.getsize(p)), (p, None, 512 + size))
+                    v = self.vol(p)
+                    self.assertGreater(v.total_bytes, size * 0.96)
+                    self.assertLessEqual(v.off + v.bpb.total * 512, size)
+                    self.assertEqual(v.bits, 16 if size > 17 << 20 else 12)
+                    # FAT の種類は、区画の種別とクラスタ数のどちらで判断しても一致すること
+                    self.assertEqual(v.bits, 12 if v.nclus < 4085 else 16)
+                    self.assertEqual(v.nclus, (v.bpb.total * 512 - (v.data_off - v.off)) // v.csize)
+                    self.exercise(p, 25, v.bits)
+                    for x in self.opened:
+                        x.img.close()
+
+    def test_blank_floppy(self):
+        for ext in ("hdm", "d88", "fdi", "nfd"):
+            for fill in (b"\0", b"\xE5"):
+                raw = images.build_floppy(ext, self.GEO, fill * 1261568)
+                p, d = self.fix("b." + ext, raw, True)
+                self.assertTrue(d.fixes[0].blank)
+                self.exercise(p, 20)
+        empty = b"NEW".ljust(26, b"\0") + b"\0\x20" + struct.pack("<I", 688) + bytes(656)     # NP2 が作る空の D88
+        p, _ = self.fix("np2.d88", empty, True)
+        self.exercise(p, 20)
+
+    def test_foreign_disks_are_never_formatted(self):
+        rnd = random.Random(3)
+        game = b"\xEB\x10" + rnd.randbytes(1261566)
+        sparse = bytearray(1261568)
+        sparse[600000:600100] = b"GAME DATA!" * 10
+        basic = b"\0" * 900000 + b"\xFF" * 361568
+        for data in (game, bytes(sparse), basic):
+            for ext in ("hdm", "d88"):
+                p = self.put("g." + ext, images.build_floppy(ext, self.GEO, data))
+                self.assertEqual(repair.diagnose(p).fixes, [])
+        geo = (640, 8, 32, 512)
+        body = bytearray(640 * 8 * 32 * 512)
+        body[70000000:70000004] = b"data"
+        p = self.put("g.nhd", nhd(bytes(body), *geo))
+        self.assertEqual(repair.diagnose(p).fixes, [])
+
+    def test_floppy_damage(self):
+        good = self.filled_fd()
+        boot = b"\xF6" * 1024 + good[1024:]
+        fat1 = good[:1024] + b"\0" * 2048 + good[3072:]
+        both = b"\0" * 3072 + good[3072:]
+        idb = good[:1024] + b"\0\0\0" + good[1027:3072] + b"\0\0\0" + good[3075:]
+        for n, data in enumerate((boot, fat1, both, idb)):
+            for ext in ("hdm", "d88"):
+                with self.subTest(f"{n}{ext}"):
+                    if n == 0:      # BPB だけの破損は修復しなくても開ける
+                        p = self.put("ok." + ext, images.build_floppy(ext, self.GEO, data))
+                        self.assertIsNone(repair.diagnose(p))
+                        continue
+                    for place in (False, True):
+                        p, _ = self.fix("x%d%d.%s" % (n, place, ext), images.build_floppy(ext, self.GEO, data), place)
+                        self.assertEqual(self.files(p), self.want)
+
+    def test_floppy_container(self):
+        good = self.filled_fd()
+        fdi = images.build_floppy("fdi", self.GEO, good)
+        p, d = self.fix("cut.hdm", good[:900000])
+        self.assertEqual(self.files(p), self.want)
+        self.assertIn("切れて", d.reason)
+        self.assertEqual(self.files(self.fix("long.hdm", good + b"xyz")[0]), self.want)
+        self.assertEqual(self.files(self.fix("cut.fdi", fdi[:900000])[0]), self.want)
+        self.assertEqual(self.files(self.fix("head.fdi", b"\0" * 4096 + good)[0]), self.want)
+        p, _ = self.fix("wrong.hdm", images.build_floppy("d88", self.GEO, good))
+        self.assertTrue(p.endswith("_修復.d88"))
+        self.assertEqual(self.files(p), self.want)
+        p, _ = self.fix("wrong.d88", good)
+        self.assertEqual(self.files(p), self.want)
+        self.assertEqual(repair.diagnose(self.put("zero.d88", b"")).fixes, [])
+
+    def test_hard_damage(self):
+        geo = (600, 8, 17, 512)
+        body, off = make_fat_hd(*geo, 3, 16, 1024, 2, 0x11)
+        for ext, wrap in (("nhd", nhd), ("hdi", hdi)):
+            src = self.put("s." + ext, wrap(body, *geo))
+            v = self.vol(src)
+            v.write_file(v.mkdir(0, "D"), "F.BIN", b"data" * 5000)
+            # ファイルの中に別のディスクイメージがあっても、区画と取り違えない
+            v.write_file(0, "IMAGE.HDM", format_floppy(self.GEO))
+            want = self.files(src)
+            full = self.slurp(src)
+            hs = 512 if ext == "nhd" else 4096
+            data = full[hs:]
+            cases = {"table": full[:hs + 512] + bytes(512) + full[hs + 1024:],
+                     "tablejunk": full[:hs + 512] + b"\x99" * 512 + full[hs + 1024:],
+                     "ipl": full[:hs] + bytes(1024) + full[hs + 1024:],
+                     "geometry": wrap(data, 255, 8, 40, 512),
+                     "both": wrap(data[:512] + bytes(512) + data[1024:], 255, 8, 40, 512),
+                     "header": b"\0" * 512 + full[512:]}
+            for n, d in cases.items():
+                for place in (False, True):
+                    with self.subTest(ext + n + str(place)):
+                        p, _ = self.fix("%s%d.%s" % (n, place, ext), d, place)
+                        self.assertEqual(self.files(p), want)
+                        self.assertEqual(self.vol(p).off, off)
+                        self.assertEqual(self.slurp(p)[hs + off:], full[hs + off:])
+
+    def test_multi_d88(self):
+        one = images.build_floppy("d88", self.GEO, format_floppy(self.GEO), "A")
+        two = images.build_floppy("d88", self.GEO, bytes(1261568), "B")
+        p = self.put("m.d88", one + two)
+        d = repair.diagnose(p)
+        out, _ = repair.apply_fix(p, d.fixes[0], False)
+        self.assertIsNone(repair.diagnose(out))
+        self.assertEqual(self.slurp(out)[:len(one)], one)
+
+    def test_changed_file_is_refused(self):
+        p = self.put("b.hdm", bytes(1261568))
+        sig = images._signature(p)
+        d = repair.diagnose(p)
+        with open(p, "r+b") as f:
+            f.write(b"NEW DATA")
+        os.utime(p, (5, 5))
+        with self.assertRaises(DiskError):
+            repair.apply_fix(p, d.fixes[0], True, sig)
+
+    def test_fuzz(self):
+        rnd = random.Random(9)
+        good = self.filled_fd()
+        for n in range(60):
+            ext = rnd.choice(["d88", "fdi", "nfd", "hdm"])
+            d = bytearray(images.build_floppy(ext, self.GEO, good))
+            for _ in range(rnd.choice([3, 60])):
+                d[rnd.randrange(6000)] = rnd.randrange(256)
+            p = self.put("f%d.%s" % (n, ext), d[:rnd.choice([len(d), rnd.randrange(len(d))])])
+            r = repair.diagnose(p)
+            if r and r.fixes:
+                out, _ = repair.apply_fix(p, r.fixes[0], False)
+                self.vol(out).list()
 
 
 if __name__ == "__main__":

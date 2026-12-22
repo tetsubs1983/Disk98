@@ -18,14 +18,14 @@ from PyQt6.QtGui import (QAction, QColor, QDrag, QFont, QFontDatabase, QIcon, QK
                          QPalette, QPixmap)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                              QFileDialog, QFileIconProvider, QFormLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                             QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QSplitter,
+                             QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QRadioButton, QSplitter,
                              QStackedWidget, QToolBar, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from d98core import fat, images
+from d98core import fat, images, repair
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.1.0"
+APP, VERSION = "Disk98", "1.2.0"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -558,6 +558,47 @@ class Library(QWidget):
         m.exec(self.table.viewport().mapToGlobal(pos))
 
 
+class RepairDialog(QDialog):
+    """診断結果を見せて、直し方と保存先を選んでもらう。"""
+
+    def __init__(self, parent, path, diag, writable):
+        super().__init__(parent)
+        self.setWindowTitle("ディスクの修復")
+        self.setMinimumWidth(520)
+        self.fix = fix = diag.fixes[0]
+        lay = QVBoxLayout(self)
+
+        def text(t, bold=False):
+            x = QLabel(t)
+            x.setWordWrap(True)
+            x.setTextFormat(Qt.TextFormat.PlainText)
+            if bold:
+                f = x.font()
+                f.setBold(True)
+                x.setFont(f)
+            lay.addWidget(x)
+        text(f"「{os.path.basename(path)}」は、このままでは開けません。", True)
+        text(diag.reason)
+        lay.addSpacing(8)
+        text("直し方: " + fix.title, True)
+        text(fix.detail)
+        lay.addSpacing(8)
+        self.copy = QRadioButton(f"修復したコピーを作って開く ({os.path.basename(repair.copy_name(path, fix))})")
+        self.place = QRadioButton("元のファイルを直す" + ("" if fix.blank else " (先にバックアップを作ります)"))
+        lay.addWidget(self.copy)
+        lay.addWidget(self.place)
+        ok = writable and not fix.ext
+        self.place.setEnabled(ok)
+        (self.place if fix.blank and ok else self.copy).setChecked(True)
+        text("元のファイルを直す場合は、先にエミュレーターを終了してください。")
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Ok).setText("初期化する" if fix.blank else "修復する")
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("何もしない")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+
 # --------------------------------------------------------------------------
 # メインウィンドウ
 # --------------------------------------------------------------------------
@@ -649,6 +690,7 @@ class MainWindow(QMainWindow):
         self.a_paste = A("貼り付け", self.paste, 0xE77F, "Ctrl+V")
         self.a_all = A("すべて選択", self.view.selectAll, 0, "Ctrl+A")
         self.a_check = A("ディスクを検査", self.check_disk, 0xE9D9)
+        self.a_repair = A("開けないディスクを修復...", self.repair_current, 0xE90F)
         self.a_unprotect = A("ライトプロテクトを解除", self.unprotect, 0xE785)
         self.a_prev = A("プレビュー", self.toggle_preview, 0xE8A1, "Ctrl+P")
         self.a_prev.setCheckable(True)
@@ -673,7 +715,7 @@ class MainWindow(QMainWindow):
                 ("編集(&E)", (self.a_import, self.a_importd, self.a_export, None, self.a_cut, self.a_copy, self.a_paste,
                             self.a_all, None, self.a_mkdir, self.a_rename, self.a_delete, self.m_attr)),
                 ("表示(&V)", (self.a_back, self.a_fwd, self.a_up, self.a_reload, None, self.a_prev)),
-                ("ツール(&T)", (self.a_check, self.a_unprotect, None, self.a_backup)),
+                ("ツール(&T)", (self.a_check, self.a_repair, self.a_unprotect, None, self.a_backup)),
                 ("ヘルプ(&H)", (a_about,))):
             m = mb.addMenu(title)
             for x in items:
@@ -736,6 +778,7 @@ class MainWindow(QMainWindow):
         cur = None if lib else self._current_mount()
         self.a_close.setEnabled(bool(cur))
         self.a_conv.setEnabled(bool(cur))
+        self.a_repair.setEnabled(bool(cur and cur.errors))
         for a in (self.a_import, self.a_importd, self.a_mkdir, self.a_paste):
             a.setEnabled(writable)
         for a in (self.a_delete, self.a_cut):
@@ -836,18 +879,82 @@ class MainWindow(QMainWindow):
                 self._show_mount(old)
                 continue
             box = []
-            if not self.guard(lambda: box.append(Mount(p))):
+
+            def load():
+                try:
+                    box.append(Mount(p))
+                except DiskError:
+                    pass                    # 理由は修復の診断で調べて見せる
+            if not self.guard(load):
+                continue
+            if not box or not box[0].vols:
+                for m in box:
+                    m.close()
+                self.repair_disk(p)
                 continue
             m = box[0]
-            if not m.vols and m.errors:
-                self.error(f"{os.path.basename(p)}\n\n{m.errors[0][2]}")
-                m.close()
-                continue
             self.mounts.append(m)
             self.cfg.setValue("dir", os.path.dirname(p))
             self.library.add(p, m.disks[0].kind)
             self._rebuild_tree()
             self._show_mount(m)
+
+    def repair_disk(self, p):
+        """開けないイメージを調べ、直せるものは確認のうえで直して開く。"""
+        box = []
+
+        def look():
+            sig = images._signature(p)
+            dlg, step = self.progress("ディスクを調べています", 1000)
+            last = [0]
+
+            def cb(pos, size):
+                now = pos * 1000 // max(1, size)
+                step(max(0, now - last[0]))
+                last[0] = max(last[0], now)
+            try:
+                box.append((repair.diagnose(p, cb), sig))
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+        if not self.guard(look):
+            return
+        diag, sig = box[0]
+        name = os.path.basename(p)
+        if not diag:
+            self.error(f"{name}\n\n修復が必要な問題は見つかりませんでした。")
+            return
+        if not diag.fixes:
+            self.error(f"{name}\n\n{diag.reason}")
+            return
+        in_place = self.choose_repair(p, diag)
+        if in_place is None:
+            return
+        out = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok = self.guard(lambda: out.extend(repair.apply_fix(p, diag.fixes[0], in_place, sig)))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if ok:
+            old = next((m for m in self.mounts if os.path.normcase(m.path) == os.path.normcase(out[0])), None)
+            if old:
+                self._remount(old)
+            self.open_paths([out[0]])
+            done = "初期化しました" if diag.fixes[0].blank else "修復しました"
+            self.flash(f"{os.path.basename(out[0])} を{done}"
+                       + (f" (元の内容: {os.path.basename(out[1])})" if out[1] else ""))
+
+    def choose_repair(self, p, diag):
+        """元を直すなら True、コピーなら False、やめるなら None。"""
+        d = RepairDialog(self, p, diag, os.access(p, os.W_OK))
+        return d.place.isChecked() if d.exec() == QDialog.DialogCode.Accepted else None
+
+    def repair_current(self):
+        """複数枚入りのイメージなどで、一部のディスクだけ開けないとき。"""
+        m = self._current_mount()
+        if m:
+            self.repair_disk(m.path)
 
     def _show_mount(self, m):
         if m.vols:
@@ -1717,7 +1824,7 @@ class MainWindow(QMainWindow):
         if it:
             self.tree.setCurrentItem(it)
             self._tree_clicked(it, 0)
-            for a in (self.a_import, self.a_export, None, self.a_check, self.a_unprotect, self.a_conv, None, self.a_close):
+            for a in (self.a_import, self.a_export, None, self.a_check, self.a_repair, self.a_unprotect, self.a_conv, None, self.a_close):
                 m.addSeparator() if a is None else m.addAction(a)
         else:
             m.addActions([self.a_open, self.a_new])

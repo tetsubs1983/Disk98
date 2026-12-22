@@ -201,8 +201,54 @@ one = images.build_floppy("d88", geo, format_floppy(geo), "DISK A")
 w.open_paths([put("multi.d88", one + images.build_floppy("d88", geo, bytes(1261568), "USER") + one)])
 assert len(w._current_mount().vols) == 2 and len(w._current_mount().errors) == 1
 n = len(log)
-w.open_paths([put("bad.d88", b"zzz"), put("basic.hdm", bytes(1261568))])
-assert len(log) == n + 2, log[n:]
+game = put("game.hdm", b"\xEB\x10" + os.urandom(1261566))
+w.open_paths([put("bad.d88", b"zzz"), game])      # 直せないものは理由だけ出す
+assert len(log) == n + 2 and "修復は行いません" in log[-1], log[n:]
+
+# 開けないディスクの修復: やめる / コピー / 元を直す
+answers, dialogs = [], []
+
+
+def choose(self, p, diag):
+    d = disk98.RepairDialog(self, p, diag, True)
+    d.show()
+    pump()
+    dialogs.append(d.place.isChecked())
+    if shot:
+        d.grab().save(os.path.join(shot, f"repair{len(dialogs)}.png"))
+    d.close()
+    return answers.pop(0)
+
+
+disk98.MainWindow.choose_repair = choose
+blank = put("blank.nhd", nhd(bytes(600 * 8 * 17 * 512), *hgeo))
+count = len(w.mounts)
+answers[:] = [None]
+w.open_paths([blank])
+assert len(w.mounts) == count and not any(open(blank, "rb").read()[512:])
+answers[:] = [True]
+w.open_paths([blank])
+assert w.vol.mount.path == blank and w.vol.bits == 16 and names(w) == []
+assert w.import_paths([src[0]], w.vol, ()) and names(w) == ["README.DOC"]
+w.close_current()
+broken = bytearray(open(hd, "rb").read())
+broken[1024:1536] = bytes(512)
+bp = put("broken.nhd", broken)
+answers[:] = [False]
+w.open_paths([bp])
+assert w.vol.mount.path.endswith("broken_修復.nhd") and "DATA" in names(w)
+assert open(bp, "rb").read() == broken
+w.close_current()
+assert dialogs == [True, True, False], dialogs     # 空のディスクは元を直す、データ入りはコピーが初期値
+for f in ("blank.nhd", "broken_修復.nhd"):
+    w.library.remove([os.path.join(tmp, f)])
+# 複数枚のうち 1 枚だけ空: 開いたまま直せる
+m = next(m for m in w.mounts if m.path.endswith("multi.d88"))
+w._show_mount(m)
+assert w.a_repair.isEnabled()
+answers[:] = [True]
+w.repair_current()
+assert len(m.vols) == 3 and not m.errors and not w.a_repair.isEnabled()
 pump()
 if shot:
     w.navigate(w.mounts[0].vols[0][1], ())
