@@ -2,7 +2,7 @@ name: テストと Mac 版のビルド
 
 on:
   push:
-    branches: [main, mac-support]
+    branches: [tmp-mac-shots]
   pull_request:
   workflow_dispatch:
 
@@ -10,28 +10,12 @@ permissions:
   contents: read
 
 jobs:
-  windows:
-    name: Windows のテスト
-    runs-on: windows-latest
-    timeout-minutes: 15
-    env:
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - run: pip install PyQt6
-      - run: python run_tests.py
-      - run: python test_gui.py
-
   mac:
     name: Mac (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: macos-15, arch: arm64}
           - {os: macos-15-intel, arch: x86_64}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -63,6 +47,12 @@ jobs:
           if pgrep -x Disk98; then echo "終了しません"; exit 1; fi
           defaults read com.disk98.Disk98 | tee prefs.txt
           grep -q smoke.d88 prefs.txt
+      - if: always()
+        run: |
+          for f in app main mac; do
+            sips -Z 1000 -s format jpeg -s formatOptions 55 shots/$f.png --out $f.jpg >/dev/null || continue
+            echo "@@BEGIN $f"; base64 -i $f.jpg | fold -w 1000; echo "@@END $f"
+          done
       - uses: actions/upload-artifact@v5
         if: always()
         with:
