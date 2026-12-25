@@ -1,0 +1,74 @@
+name: テストと Mac 版のビルド
+
+on:
+  push:
+    branches: [main, mac-support]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows のテスト
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install PyQt6
+      - run: python run_tests.py
+      - run: python test_gui.py
+
+  mac:
+    name: Mac (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, arch: arm64}
+          - {os: macos-15-intel, arch: x86_64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install PyQt6 pyinstaller pillow
+      - run: python run_tests.py
+      - run: mkdir shots && python test_gui.py shots
+      - run: python test_mac.py shots
+      - name: ビルド
+        run: ./build_mac.sh "$(sed -n 's/^APP, VERSION = "Disk98", "\(.*\)"/\1/p' disk98.py)"
+      - name: 完成したアプリでディスクを開く
+        run: |
+          python - <<'EOF'
+          from d98core import images
+          from d98core.fat import format_floppy
+          g = (77, 2, 8, 1024)
+          images.write_new_file("smoke.d88", images.build_floppy("d88", g, format_floppy(g, "SMOKE"), "SMOKE"))
+          EOF
+          open -a "$PWD/dist/Disk98.app" smoke.d88
+          sleep 15
+          screencapture -x shots/app.png || true
+          pgrep -x Disk98
+          osascript -e 'quit app "Disk98"' || pkill -x Disk98
+          sleep 3
+          defaults read com.disk98.Disk98 | tee prefs.txt
+          grep -q smoke.d88 prefs.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.arch }}
+          path: shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Disk98-mac-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
