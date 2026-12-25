@@ -1,6 +1,6 @@
 # Disk98
 
-PC-98 エミュレーターの仮想ディスクを、エクスプローラーのように開いて読み書きするファイラー (Windows 10/11)。
+PC-98 エミュレーターの仮想ディスクを、エクスプローラーのように開いて読み書きするファイラー (Windows 10/11、macOS は試験版)。
 
 ![画面](screenshot.png)
 
@@ -45,9 +45,18 @@ N88-BASIC やゲーム独自形式のように、データはあるが FAT で�
 - 他のソフトがイメージを書き換えていたら上書きせず読み直す
 - **エミュレーターで使用中のディスクには書き込まないこと** (エミュレーター側が古い内容を持っていると壊れる)
 
+## Mac 版 (試験版)
+
+機能は Windows 版と同じです。Apple の署名と公証をしていないので、初回は開こうとすると止められます。
+そのあと「システム設定」→「プライバシーとセキュリティ」→「このまま開く」を選んでください。
+
+- Ctrl は Command に読み替え。戻る・進む `⌘[` `⌘]`、上へ `⌘↑`、更新 `⌘R`、削除 `⌘Delete`、名前の変更は `F2`
+- 同じディスクの中で複写するときは、Option を押しながらドラッグ
+- フォルダーを取り込むとき、`.DS_Store` や `._` で始まるファイルは入れない
+
 ## ソースから動かす
 
-Windows 10/11 と Python 3 (開発は 3.14) が必要です。
+Windows 10/11 または macOS と、Python 3 (開発は 3.14) が必要です。
 
 ```powershell
 pip install PyQt6
@@ -56,10 +65,11 @@ python disk98.py
 
 ## 開発
 
-- `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`disk98.py` 画面
-- `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト
+- `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`disk98.py` 画面、`osdep.py` Windows と Mac の違い
+- `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作
 - `.\build.ps1 -Version 1.3.0` でインストーラーを 1 つ上のフォルダーに作る
   (`pip install pyinstaller pillow` と [Inno Setup 6](https://jrsoftware.org/isinfo.php) が必要)
+- `./build_mac.sh 1.3.0` で Mac 用の `.dmg` を `dist` に作る (`pip install pyinstaller pillow` が必要)。GitHub Actions でも作られる
 
 イメージ形式の仕様は [NP2kai](https://github.com/AZO234/NP2kai) のソースを参考に調べました (コードは含みません)。
 
@@ -67,4 +77,4 @@ python disk98.py
 
 このリポジトリのソースコードは [MIT License](LICENSE) です。
 画面に使っている [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) は GPL v3 (または商用ライセンス) なので、
-PyQt6 を同梱した exe やインストーラーを配布する場合は GPL v3 の条件にも従ってください。
+PyQt6 を同梱した exe・アプリ・インストーラーを配布する場合は GPL v3 の条件にも従ってください。

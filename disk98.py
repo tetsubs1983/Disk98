@@ -5,7 +5,6 @@ import glob
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -21,6 +20,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QRadioButton, QSplitter,
                              QStackedWidget, QToolBar, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+import osdep
 from d98core import fat, images, repair
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
@@ -55,13 +55,12 @@ _icons = {}
 
 
 def glyph(code, color=None):
-    """Windows 標準のアイコンフォントから、テーマに合う色のアイコンを作る。"""
+    """テーマに合う色のアイコンを作る。Windows は標準のアイコンフォント、無い環境では osdep の絵を使う。"""
     color = color or QApplication.palette().color(QPalette.ColorRole.WindowText)
     key = code, color.rgb()
     if key not in _icons:
         fams = QFontDatabase.families()
-        f = QFont("Segoe Fluent Icons" if "Segoe Fluent Icons" in fams else "Segoe MDL2 Assets")
-        f.setPixelSize(40)
+        fam = next((x for x in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if x in fams), None)
         icon = QIcon()
         for mode, alpha in ((QIcon.Mode.Normal, 255), (QIcon.Mode.Disabled, 90)):
             pm = QPixmap(48, 48)
@@ -69,9 +68,14 @@ def glyph(code, color=None):
             p = QPainter(pm)
             c = QColor(color)
             c.setAlpha(alpha)
-            p.setPen(c)
-            p.setFont(f)
-            p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, chr(code))
+            if fam:
+                f = QFont(fam)
+                f.setPixelSize(40)
+                p.setPen(c)
+                p.setFont(f)
+                p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, chr(code))
+            else:
+                osdep.draw_shape(p, code, c, pm.width())
             p.end()
             icon.addPixmap(pm, mode)
         _icons[key] = icon
@@ -251,6 +255,9 @@ class FileView(QTreeView):
     def keyPressEvent(self, ev):
         if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.state() != QAbstractItemView.State.EditingState:
             self.win.open_selected()
+        elif ev.key() == Qt.Key.Key_Backspace and osdep.MAC and ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if self.state() != QAbstractItemView.State.EditingState:
+                self.win.a_delete.trigger()     # Finder と同じ Command+Delete
         elif ev.key() == Qt.Key.Key_Backspace:
             self.win.go_up()
         else:
@@ -381,10 +388,7 @@ class Preview(QWidget):
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        f = QFont("MS Gothic")
-        f.setStyleHint(QFont.StyleHint.Monospace)
-        f.setPointSize(10)
-        self.text.setFont(f)
+        self.text.setFont(osdep.mono_font())
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
         lay.addWidget(self.head)
@@ -457,7 +461,7 @@ class LibraryTable(QTreeWidget):
     def keyPressEvent(self, ev):
         if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.activated_paths.emit()
-        elif ev.key() == Qt.Key.Key_Delete:
+        elif ev.key() == Qt.Key.Key_Delete or (osdep.MAC and ev.key() == Qt.Key.Key_Backspace):
             self.remove_paths.emit()
         else:
             super().keyPressEvent(ev)
@@ -525,8 +529,8 @@ class Library(QWidget):
         self.cfg.setValue("library", json.dumps(self.items, ensure_ascii=False))
 
     def add(self, path, kind):
-        key = os.path.normcase(path)
-        self.items = [x for x in self.items if os.path.normcase(x["path"]) != key]
+        key = osdep.path_key(path)
+        self.items = [x for x in self.items if osdep.path_key(x["path"]) != key]
         self.items.insert(0, {"path": path, "kind": kind, "last": datetime.now().strftime("%Y/%m/%d %H:%M")})
         del self.items[self.LIMIT:]
         self._save()
@@ -611,7 +615,7 @@ class Library(QWidget):
             self.remove(p)
 
     def reveal(self, path):
-        subprocess.Popen(f'explorer /select,"{path}"')
+        osdep.reveal(path)
 
     def _menu(self, pos):
         sel = self.selected()
@@ -619,7 +623,7 @@ class Library(QWidget):
             return
         m = QMenu(self)
         m.addAction("開く", self.open_selected)
-        a = m.addAction("エクスプローラーで場所を開く", lambda: self.reveal(sel[0]))
+        a = m.addAction(osdep.REVEAL_TEXT, lambda: self.reveal(sel[0]))
         a.setEnabled(len(sel) == 1 and sel[0] not in self.missing)
         m.addSeparator()
         m.addAction("一覧から外す (ファイルは消しません)", self.remove_selected)
@@ -731,15 +735,16 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda *_: slot())
         a.glyph = code
         if key:
-            a.setShortcuts([QKeySequence(k) for k in (key if isinstance(key, list) else [key])])
-        a.setToolTip(tip or text.replace("...", "") + (f" ({a.shortcut().toString()})" if key else ""))
+            a.setShortcuts([QKeySequence(k) for k in osdep.keys(key)])
+        fmt = QKeySequence.SequenceFormat.NativeText if osdep.MAC else QKeySequence.SequenceFormat.PortableText
+        a.setToolTip((tip or text.replace("...", "")) + (f" ({a.shortcut().toString(fmt)})" if key else ""))
         return a
 
     def _build_actions(self):
         A = self._act
         self.a_new = A("新規ディスク...", self.new_disk, 0xE710, "Ctrl+N")
         self.a_open = A("開く...", self.open_dialog, 0xE8E5, "Ctrl+O")
-        self.a_lib = A("ディスク一覧", self.toggle_library, 0xE8F1, "Ctrl+L", "開いたことのあるディスクの一覧 (Ctrl+L)")
+        self.a_lib = A("ディスク一覧", self.toggle_library, 0xE8F1, "Ctrl+L", "開いたことのあるディスクの一覧")
         self.a_lib.setCheckable(True)
         self.a_conv = A("別の形式で保存...", self.convert, 0xE792, "Ctrl+Shift+S")
         self.a_close = A("このディスクを閉じる", self.close_current, 0xE8BB, "Ctrl+W")
@@ -747,9 +752,9 @@ class MainWindow(QMainWindow):
         self.a_fwd = A("進む", lambda: self.go_hist(1), 0xE72A, "Alt+Right")
         self.a_up = A("上へ", self.go_up, 0xE74A, "Alt+Up")
         self.a_reload = A("最新の状態に更新", self.reload_current, 0xE72C, "F5")
-        self.a_import = A("取り込む...", self.import_dialog, 0xE8B5, "Ctrl+I", "Windows のファイルをディスクへ入れる (Ctrl+I)")
+        self.a_import = A("取り込む...", self.import_dialog, 0xE8B5, "Ctrl+I", f"{osdep.OS_NAME} のファイルをディスクへ入れる")
         self.a_importd = A("フォルダーを取り込む...", self.import_folder, 0xE8B7)
-        self.a_export = A("取り出す...", self.export_dialog, 0xEDE1, "Ctrl+E", "選んだ項目 (無ければ全部) を Windows へ取り出す (Ctrl+E)")
+        self.a_export = A("取り出す...", self.export_dialog, 0xEDE1, "Ctrl+E", f"選んだ項目 (無ければ全部) を {osdep.OS_NAME} へ取り出す")
         self.a_mkdir = A("新しいフォルダー", self.new_folder, 0xE8F4, "Ctrl+Shift+N")
         self.a_rename = A("名前の変更", self.start_rename, 0xE8AC, "F2")
         self.a_delete = A("削除", self.delete_selected, 0xE74D, "Delete")
@@ -767,6 +772,11 @@ class MainWindow(QMainWindow):
         self.a_backup.setChecked(self.cfg.value("backup", True, bool))
         a_quit = A("終了", self.close)
         a_about = A("Disk98 について", self.about)
+        if osdep.MAC:                    # どちらも Disk98 メニューへ移る
+            a_quit.setText("Disk98 を終了")
+            a_quit.setShortcut(QKeySequence("Ctrl+Q"))
+            a_quit.setMenuRole(QAction.MenuRole.QuitRole)
+            a_about.setMenuRole(QAction.MenuRole.AboutRole)
         self.a_attr = []
         self.m_attr = QMenu("属性", self)
         for bit, name in ((1, "読み取り専用 (R)"), (2, "隠し (H)"), (4, "システム (S)"), (32, "アーカイブ (A)")):
@@ -785,7 +795,7 @@ class MainWindow(QMainWindow):
                 ("表示(&V)", (self.a_back, self.a_fwd, self.a_up, self.a_reload, None, self.a_prev)),
                 ("ツール(&T)", (self.a_check, self.a_repair, self.a_unprotect, None, self.a_backup)),
                 ("ヘルプ(&H)", (a_about,))):
-            m = mb.addMenu(title)
+            m = mb.addMenu(osdep.menu_title(title))
             for x in items:
                 m.addSeparator() if x is None else m.addMenu(x) if isinstance(x, QMenu) else m.addAction(x)
         tb = QToolBar("ツールバー")
@@ -934,7 +944,7 @@ class MainWindow(QMainWindow):
 
     # ---- ディスクを開く・閉じる ----
     def open_dialog(self):
-        pats = " ".join("*." + e for e in images.ALL_EXTS)
+        pats = " ".join("*." + e for e in images.ALL_EXTS + (tuple(e.upper() for e in images.ALL_EXTS) if osdep.MAC else ()))
         fs, _ = QFileDialog.getOpenFileNames(self, "ディスクイメージを開く", self.cfg.value("dir", ""),
                                              f"ディスクイメージ ({pats});;すべてのファイル (*)")
         self.open_paths(fs)
@@ -942,7 +952,7 @@ class MainWindow(QMainWindow):
     def open_paths(self, paths):
         for p in paths:
             p = os.path.abspath(p)
-            old = next((m for m in self.mounts if os.path.normcase(m.path) == os.path.normcase(p)), None)
+            old = next((m for m in self.mounts if osdep.path_key(m.path) == osdep.path_key(p)), None)
             if old:
                 self._show_mount(old)
                 continue
@@ -1005,7 +1015,7 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         if ok:
-            old = next((m for m in self.mounts if os.path.normcase(m.path) == os.path.normcase(out[0])), None)
+            old = next((m for m in self.mounts if osdep.path_key(m.path) == osdep.path_key(out[0])), None)
             if old:
                 self._remount(old)
             self.open_paths([out[0]])
@@ -1426,19 +1436,22 @@ class MainWindow(QMainWindow):
         return bs.get(m.clickedButton(), "cancel"), chk.isChecked()
 
     def import_paths(self, paths, v, path, then=None):
-        """Windows のファイル・フォルダを v の path へ入れる。全部成功したときだけ書き込む。"""
+        """パソコン側のファイル・フォルダを v の path へ入れる。全部成功したときだけ書き込む。"""
         paths = [os.path.abspath(p) for p in paths]
         if not v or not paths or not self.prepare_write(v):
             return False
         renamed, added = [], []
 
+        def usable(x):
+            return not x.is_symlink() and not osdep.is_junk(x.name)
+
         def scan(p):
             if os.path.isdir(p):
-                return sum(scan(x.path) for x in os.scandir(p) if not x.is_symlink())
+                return sum(scan(x.path) for x in os.scandir(p) if usable(x))
             return os.path.getsize(p)
 
         def work():
-            if any(os.path.normcase(p) == os.path.normcase(v.mount.path) for p in paths):
+            if any(osdep.path_key(p) == osdep.path_key(v.mount.path) for p in paths):
                 raise DiskError("開いているディスクイメージ自身は取り込めません")
             total = sum(scan(p) for p in paths)
             if total > v.total_bytes:
@@ -1447,7 +1460,7 @@ class MainWindow(QMainWindow):
             policy = [None]
 
             def put(p, d, top):
-                name = os.path.basename(p.rstrip("\\/"))
+                name = fat.compose(os.path.basename(p.rstrip("\\/")))
                 old = v.find(d, name)
                 mt = datetime.fromtimestamp(max(0, os.path.getmtime(p)))
                 step(0, name)
@@ -1457,7 +1470,7 @@ class MainWindow(QMainWindow):
                     c = old.cluster if old else v.mkdir(d, name, mt)
                     got = old.name if old else next(e.name for e in v.list(d) if e.cluster == c and e.is_dir)
                     for x in sorted(os.scandir(p), key=lambda x: x.name.lower()):
-                        if not x.is_symlink():
+                        if usable(x):
                             put(x.path, c, False)
                 else:
                     if old and not old.is_dir:
@@ -1507,10 +1520,10 @@ class MainWindow(QMainWindow):
             base = safe_name(e.name)
             stem, dot, ext = base.partition(".")
             p, n = os.path.join(folder, base), 1
-            while os.path.normcase(p) in made:
+            while osdep.path_key(p) in made:
                 n += 1
                 p = os.path.join(folder, f"{stem}({n}){dot}{ext}")
-            made.add(os.path.normcase(p))
+            made.add(osdep.path_key(p))
             step(0, e.name)
             if e.is_dir:
                 os.makedirs(p, exist_ok=True)
@@ -1634,11 +1647,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _button_down():
-        if sys.platform != "win32":
-            return True
-        import ctypes
-        key = ctypes.windll.user32.GetAsyncKeyState
-        return bool((key(1) | key(2)) & 0x8000)
+        return osdep.button_down()
 
     def start_drag(self, widget, v, path, items, folder=None):
         r = self._mime(False, v, path, items, folder)
@@ -1669,7 +1678,7 @@ class MainWindow(QMainWindow):
             return False
         src = self.drag_src
         same = self._internal(md, src) and src[0] is v
-        ctrl = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ctrl = bool(ev.modifiers() & osdep.COPY_KEY)
         if self._internal(md, src):
             whole = src[2] is None
             # 落とせない場所: 空いている所 / ディスク全体を自分自身へ / フォルダを自分自身やその中へ
@@ -1890,7 +1899,7 @@ class MainWindow(QMainWindow):
             self.create_disk(p, dlg.build)
 
     def _is_open(self, p):
-        return any(os.path.normcase(m.path) == os.path.normcase(os.path.abspath(p)) for m in self.mounts)
+        return any(osdep.path_key(m.path) == osdep.path_key(os.path.abspath(p)) for m in self.mounts)
 
     def create_disk(self, p, build):
         if self._is_open(p):
@@ -2008,13 +2017,19 @@ def main():
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Disk98.App")
-    app = QApplication(sys.argv)
+    app = osdep.App(sys.argv)
     app.setApplicationName(APP)
-    app.setFont(QFont("Yu Gothic UI", 9))
+    if f := osdep.ui_font():
+        app.setFont(f)
+    files = [os.path.abspath(a) for a in sys.argv[1:] if os.path.isfile(a)]
+    if osdep.MAC:
+        os.chdir(os.path.expanduser("~"))       # Finder から起動すると / なので、保存先の初期値をホームにする
     clean_old_temp()
     w = MainWindow()
     w.show()
-    w.open_paths([a for a in sys.argv[1:] if os.path.isfile(a)])
+    w.open_paths(files)
+    app.window = w
+    app.open_waiting()
     sys.exit(app.exec())
 
 

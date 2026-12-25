@@ -766,5 +766,13 @@ class Repair(Base):
                 self.vol(out).list()
 
 
+class MacNames(Base):
+    def test_decomposed_names(self):
+        """Mac の分解された濁点は 1 文字にまとめ、cp932 の別字体は変えない。"""
+        self.assertEqual(fat.compose("\u30b1\u3099\u30fc\u30e0\u306f\u309a.TXT"), "\u30b2\u30fc\u30e0\u3071.TXT")
+        self.assertEqual(fat.compose("\ufa19\u795e"), "\ufa19\u795e")
+        self.assertEqual(fat.encode_name("\u304b\u3099.TXT"), ("\u304c".encode("cp932").ljust(8) + b"TXT", True))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,8 @@ from d98core.fat import format_floppy
 from test_core import make_fat_hd, nhd
 
 app = QApplication(sys.argv[:1])
-app.setFont(disk98.QFont("Yu Gothic UI", 9))
+if disk98.osdep.ui_font():
+    app.setFont(disk98.osdep.ui_font())
 tmp = tempfile.mkdtemp(prefix="d98test-")
 log = []
 disk98.MainWindow.error = lambda s, t: log.append(t)
@@ -198,7 +199,9 @@ def tree_drag(v, path):
 
 def tree_drop(md, v, path):
     """ツリーの項目の上へ落とす。受け付けたかを返す。"""
-    it = w._find_item(v, path)
+    it = up = w._find_item(v, path)
+    while up := up.parent():            # scrollToItem が親を開くかは環境によるので、先に開いておく
+        up.setExpanded(True)
     w.tree.scrollToItem(it)
     pump()
     A = Qt.DropAction

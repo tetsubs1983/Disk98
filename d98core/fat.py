@@ -1,7 +1,9 @@
 """PC-98 の区画表と FAT12/16/32 の読み書き。"""
 from __future__ import annotations
 
+import re
 import struct
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -190,6 +192,15 @@ def decode_name(raw: bytes) -> str:
     return f"{base}.{ext}" if ext else base
 
 
+def compose(name: str) -> str:
+    """Mac のファイル名は「か」+「゛」のように分かれていることがあるので 1 文字にまとめる。
+
+    全体を NFC にすると、cp932 にある別字体の漢字 (神 など) まで変わるため、記号の付いた文字だけを直す。
+    """
+    return re.sub("[^\u0300-\u036f\u3099\u309a][\u0300-\u036f\u3099\u309a]+",
+                  lambda m: unicodedata.normalize("NFC", m[0]), name)
+
+
 def encode_name(name: str):
     """8.3 の 11 バイトへ変換する。(raw, 元の名前どおりに入ったか) を返す。"""
     exact = True
@@ -211,6 +222,7 @@ def encode_name(name: str):
             out += b
         return out
 
+    name = compose(name)
     stripped = name.strip().rstrip(".")
     if stripped != name:
         exact = False
