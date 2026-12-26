@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 VERSION="${1:?バージョンを指定してください (例: ./build_linux.sh 1.4.0)}"
 grep -qF "\"Disk98\", \"$VERSION\"" disk98.py || { echo "disk98.py の VERSION が $VERSION ではありません" >&2; exit 1; }
 python3 -m PyInstaller --noconfirm --onedir --windowed --name Disk98 \
-    --add-data "assets/Disk98.ico:assets" --add-data "licenses:licenses" --add-data "LICENSE:licenses" \
+    --add-data "$PWD/assets/Disk98.ico:assets" --add-data "$PWD/licenses:licenses" --add-data "$PWD/LICENSE:licenses" \
     --distpath dist --workpath build --specpath build/spec-linux \
     --exclude-module tkinter --exclude-module numpy --exclude-module PIL \
     --exclude-module PyQt6.QtNetwork --exclude-module PyQt6.QtQml --exclude-module PyQt6.QtQuick \
