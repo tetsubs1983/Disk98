@@ -674,7 +674,7 @@ class RepairDialog(QDialog):
 class ArchiveDialog(QDialog):
     """書庫の中身の一覧と、解凍先の選択。"""
 
-    def __init__(self, parent, name, arc, writable):
+    def __init__(self, parent, name, arc, writable, folder=True):
         super().__init__(parent)
         self.setWindowTitle(f"{name} の中身")
         self.resize(720, 460)
@@ -703,11 +703,13 @@ class ArchiveDialog(QDialog):
         note = QLabel("一覧で選ぶと、その項目だけを解凍します。何も選ばなければ全部です。"
                       + ("" if writable else "\nこのディスクには書き込めないので、ディスクの中へは解凍できません。"))
         lay = QVBoxLayout(self)
-        for x in (head, t, note):
+        self.folder = QCheckBox("書庫名のサブフォルダーを作る")
+        self.folder.setChecked(folder)
+        for x in (head, t, note, self.folder):
             lay.addWidget(x)
         bb = QDialogButtonBox()
         self.buttons = {}
-        for act, text in (("here", "ここに解凍"), ("folder", "フォルダーを作って解凍"), ("pc", f"{osdep.OS_NAME} へ解凍...")):
+        for act, text in (("disk", "ディスクの中へ解凍"), ("pc", f"{osdep.OS_NAME} へ解凍...")):
             b = self.buttons[act] = bb.addButton(text, QDialogButtonBox.ButtonRole.ActionRole)
             b.clicked.connect(lambda _, a=act: self.choose(a))
             b.setEnabled(bool(arc.members) and (writable or act == "pc"))
@@ -813,9 +815,10 @@ class MainWindow(QMainWindow):
         self.a_importd = A("フォルダーを取り込む...", self.import_folder, 0xE8B7)
         self.a_export = A("取り出す...", self.export_dialog, 0xEDE1, "Ctrl+E", f"選んだ項目 (無ければ全部) を {osdep.OS_NAME} へ取り出す")
         self.a_arc = A("書庫の中身を見る...", self.show_archive, 0xE7B8, None, "LZH / ZIP などの中身を見て、解凍する")
-        self.a_unpack = A("ここに解凍", lambda: self.unpack("here"))
-        self.a_unpackf = A("フォルダーを作って解凍", lambda: self.unpack("folder"))
-        self.a_unpackp = A(f"{osdep.OS_NAME} へ解凍...", lambda: self.unpack("pc"))
+        self.a_unpack = A("ここに解凍 (サブフォルダーなし)", lambda: self.unpack(False, False))
+        self.a_unpackf = A("ここに解凍 (サブフォルダーあり)", lambda: self.unpack(False, True))
+        self.a_unpackp = A(f"{osdep.OS_NAME} へ解凍 (サブフォルダーなし)...", lambda: self.unpack(True, False))
+        self.a_unpackpf = A(f"{osdep.OS_NAME} へ解凍 (サブフォルダーあり)...", lambda: self.unpack(True, True))
         self.a_mkdir = A("新しいフォルダー", self.new_folder, 0xE8F4, "Ctrl+Shift+N")
         self.a_rename = A("名前の変更", self.start_rename, 0xE8AC, "F2")
         self.a_delete = A("削除", self.delete_selected, 0xE74D, "Delete")
@@ -851,7 +854,7 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
         for title, items in (
                 ("ファイル(&F)", (self.a_new, self.a_open, self.a_lib, self.m_recent, None, self.a_conv, self.a_close, None, a_quit)),
-                ("書庫(&A)", (self.a_arc, None, self.a_unpack, self.a_unpackf, self.a_unpackp)),
+                ("書庫(&A)", (self.a_arc, None, self.a_unpack, self.a_unpackf, None, self.a_unpackp, self.a_unpackpf)),
                 ("編集(&E)", (self.a_import, self.a_importd, self.a_export, None, self.a_cut, self.a_copy, self.a_paste,
                             self.a_all, None, self.a_mkdir, self.a_rename, self.a_delete, self.m_attr)),
                 ("表示(&V)", (self.a_back, self.a_fwd, self.a_up, self.a_reload, None, self.a_prev)),
@@ -924,8 +927,9 @@ class MainWindow(QMainWindow):
         for a in (self.a_delete, self.a_cut):
             a.setEnabled(writable and bool(sel))
         self.a_rename.setEnabled(writable and len(sel) == 1)
-        arc = len(sel) == 1 and self.is_archive(sel[0], True)
-        for a in (self.a_arc, self.a_unpackp):
+        arc = any(self.is_archive(e, True) for e in sel)
+        self.a_arc.setEnabled(arc and len(sel) == 1)
+        for a in (self.a_unpackp, self.a_unpackpf):
             a.setEnabled(arc)
         for a in (self.a_unpack, self.a_unpackf):
             a.setEnabled(arc and writable)
@@ -1624,144 +1628,187 @@ class MainWindow(QMainWindow):
         """拡張子で判断する。sfx なら自己解凍形式かもしれない実行ファイルも含める。"""
         return not e.is_dir and e.name.rpartition(".")[2].lower() in archive.EXTS + (archive.SFX_EXTS if sfx else ())
 
-    def _open_archive(self):
-        """選択中の書庫を開いて (項目, 書庫) を返す。"""
-        sel, box = self.selected(), []
-        if not self.vol or len(sel) != 1 or sel[0].is_dir:
-            return None
-        v, e = self.vol, sel[0]
-
-        def load():
-            try:
-                box.append((e, archive.open_archive(v.read_file(e))))
-            except DiskError as err:
-                raise DiskError(f"「{e.name}」を開けません。\n\n{err}") from err
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    @staticmethod
+    def _load_archive(v, e):
         try:
-            ok = self.guard(load)
-        finally:
-            QApplication.restoreOverrideCursor()
-        return box[0] if ok else None
+            return archive.open_archive(v.read_file(e))
+        except DiskError as err:
+            raise DiskError(f"「{e.name}」を開けません。\n\n{err}") from err
 
     def show_archive(self):
-        if not (r := self._open_archive()):
+        sel, v, box = self.selected(), self.vol, []
+        if not v or len(sel) != 1 or sel[0].is_dir:
             return
-        e, arc = r
-        d = ArchiveDialog(self, e.name, arc, not self.vol.img.readonly_reason)
+        e = sel[0]
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok = self.guard(lambda: box.append(self._load_archive(v, e)))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not ok:
+            return
+        d = ArchiveDialog(self, e.name, box[0], not v.img.readonly_reason, self.cfg.value("arcfolder", True, bool))
         if d.exec() == QDialog.DialogCode.Accepted and d.act:
-            self.unpack(d.act, e, arc, d.members())
+            self.cfg.setValue("arcfolder", d.folder.isChecked())
+            self.unpack(d.act == "pc", d.folder.isChecked(), [(e, box[0], d.members())])
 
-    def unpack(self, how, e=None, arc=None, members=None):
-        """書庫を解凍する。how: here = 同じフォルダーへ / folder = 書庫名のフォルダーへ / pc = パソコンへ"""
-        if arc is None:
-            if not (r := self._open_archive()):
+    def unpack(self, to_pc, folder, jobs=None, dst=None):
+        """書庫をまとめて解凍する。folder なら書庫ごとにサブフォルダーを作る。
+
+        jobs は (項目, 書庫, 解凍するもの) の一覧で、省くと選択中の書庫を全部。
+        書庫 1 つずつを「全部成功か、何もしないか」で扱い、失敗したものがあっても残りは続ける。
+        """
+        v, path, others = self.vol, self.path, 0
+        if not v:
+            return False
+        if jobs is None:
+            sel = self.selected()
+            jobs = [(e, None, None) for e in sel if self.is_archive(e, True)]
+            others = len(sel) - len(jobs)
+        if not jobs:
+            return False
+        if to_pc:
+            dst = dst or QFileDialog.getExistingDirectory(self, "解凍先のフォルダーを選ぶ", self.cfg.value("expdir", ""))
+            if not dst:
                 return False
-            e, arc = r
-            members = arc.members
-        if not members:
-            self.error(f"「{e.name}」の中にファイルがありません。")
+            self.cfg.setValue("expdir", dst)
+        elif not self.prepare_write(v):
             return False
-        if how != "pc":
-            return self.unpack_to_disk(e, arc, members, how == "folder")
-        d = QFileDialog.getExistingDirectory(self, "解凍先のフォルダーを選ぶ", self.cfg.value("expdir", ""))
-        if not d:
-            return False
-        self.cfg.setValue("expdir", d)
-        return self.unpack_to_pc(e, arc, members, d)
+        renamed, added, failed, files, done = [], [], [], 0, 0
+        policy = [None]                 # 上書きの答え。「以降もすべて」は残りの書庫にも使う
+        stopped = False
+        for e, arc, members in jobs:
+            box = []
 
-    def _unpack_all(self, arc, members, dlg, step):
-        """全部を解凍して検査してから返す (書き込みはまだしない)。"""
-        out = []
-        for m in members:
-            QApplication.processEvents()
-            step(0, m.name)
-            out.append((m, None if m.is_dir else arc.read(m, step)))
-        return out
+            def one():
+                # 先に解凍した書庫の中身で置き換わっていることもあるので、毎回目次から読み直す
+                now = v.find(self.resolve(v, path), e.short) if arc is None else e
+                if not now or now.is_dir:
+                    raise DiskError(f"「{e.name}」が見つかりません")
+                a = arc or self._load_archive(v, now)
+                ms = a.members if members is None else members
+                if not ms:
+                    raise DiskError(f"「{e.name}」の中にファイルがありません。")
+                if to_pc:
+                    box.append(self._unpack_to_pc(now, a, ms, dst, folder, policy))
+                else:
+                    n, ren, add = self._unpack_to_disk(v, path, now, a, ms, folder, policy)
+                    renamed.extend(ren)
+                    added.extend(add)
+                    box.append(n)
 
-    def unpack_to_disk(self, e, arc, members, folder):
-        v, path = self.vol, self.path
-        if not self.prepare_write(v):
-            return False
-        size = lambda n: -(-n // v.csize)
-        renamed, added, count = [], [], [0]
-
-        def work():
-            need = sum(size(m.size) for m in members if not m.is_dir)
-            if need > v.free_clusters():        # 上書きで空く分は、解凍したあとに実際に書いてみて判断する
-                same = 0 if folder else self._replaced(v, path, members)
-                if need > v.free_clusters() + same:
-                    raise DiskError(f"ディスクの空きが足りません (解凍後 {human(need * v.csize)} / 空き {human(v.free_bytes)})。\n"
-                                    f"「{osdep.OS_NAME} へ解凍」なら、ディスクの空きに関係なく取り出せます。")
-            dlg, step = self.progress("解凍しています", sum(m.size for m in members))
-            policy, made, dirs = [None], set(), {}
-            try:
-                files = self._unpack_all(arc, members, dlg, step)
-
-                def into(d, parts, mtime=None):
-                    """parts のフォルダーを (無ければ作って) 返す。書庫の名前と実際の名前が違ってもよいよう覚えておく。"""
-                    for name in parts:
-                        key = d, name.casefold()
-                        if key not in dirs:
-                            old = v.find(d, name)
-                            if old and not old.is_dir:
-                                raise DiskError(f"「{name}」と同じ名前のファイルがあります")
-                            c = old.cluster if old else v.mkdir(d, name, mtime)
-                            if not old:
-                                note(d, name, c, True)
-                            dirs[key] = c
-                        d = dirs[key]
-                    return d
-
-                def note(d, name, got, is_dir=False):
-                    if is_dir:
-                        got = next(x.name for x in v.list(d) if x.cluster == got and x.is_dir)
-                    if got.casefold() != name.casefold():
-                        renamed.append(f"{name} → {got}")
-                    if d == top:
-                        added.append(got)
-                with v.transaction():
-                    top = self.resolve(v, path)
-                    base = top
-                    if folder:
-                        stem = os.path.splitext(e.short)[0] or "ARCHIVE"
-                        name, n = stem, 1
-                        while v.find(top, name):
-                            n += 1
-                            tail = f"_{n}"
-                            name = fat._cut_sjis(stem.encode("cp932", "replace"), 8 - len(tail)).decode("cp932") + tail
-                        base = into(top, (name,))
-                    for m, data in files:
-                        if m.is_dir:
-                            into(base, m.path, m.mtime)
-                            continue
-                        d, name = into(base, m.path[:-1]), m.path[-1]
-                        old = v.find(d, name)
-                        if old and old.is_dir:
-                            raise DiskError(f"「{name}」と同じ名前のフォルダーがあります")
-                        if old and (d, name.casefold()) not in made:
-                            act = policy[0]
-                            if not act:
-                                act, every = self._ask_overwrite(old.name)
-                                if act == "cancel":
-                                    raise Cancelled
-                                policy[0] = act if every else None
-                            if act == "no":
-                                continue
-                        got = v.write_file(d, name, data, m.mtime, m.attr & 0x27 or fat.ATTR_ARCHIVE)
-                        made.add((d, name.casefold()))
-                        count[0] += 1
-                        if not old:
-                            note(d, name, got)
-            finally:
-                dlg.close()
-                dlg.deleteLater()
-        if not self.guard(work):
-            self.refresh()
-            return False
-        self.after_write(added if v is self.vol and path == self.path else ())
-        self.flash(f"{e.name} から {count[0]} 個のファイルを解凍しました")
+            def many():
+                try:
+                    one()
+                except (DiskError, OSError, MemoryError) as err:
+                    if len(jobs) == 1:
+                        raise
+                    failed.append((e.name, str(err) or "メモリーが足りません"))
+            if not self.guard(many):
+                stopped = True
+                break
+            if box:
+                files += box[0]
+                done += 1
+        if to_pc:
+            where = f"を {dst} へ"
+        else:
+            where = "を"
+            if done:
+                self.after_write(added if v is self.vol and path == self.path else ())
+            else:
+                self.refresh()
+        if stopped and len(jobs) == 1:
+            return False                # 理由は表示済み
+        name = jobs[0][0].name if len(jobs) == 1 else f"{done} 個の書庫"
+        self.flash(("中止しました。" if stopped else "") + f"{name} から {files} 個のファイル{where}解凍しました"
+                   + (f" (書庫ではない {others} 個は飛ばしました)" if others else ""))
         self._tell_renamed("解凍し", renamed)
-        return True
+        if failed:
+            self.error(f"{len(jobs)} 個のうち {len(failed)} 個の書庫は解凍できませんでした"
+                       + (f" ({done} 個は解凍済みです)" if done else "") + "。\n\n"
+                       + "\n\n".join(f"■ {n}\n" + " ".join(t.split()) for n, t in failed[:8])
+                       + (f"\n\n… ほか {len(failed) - 8} 個" if len(failed) > 8 else ""))
+        return not failed and not stopped
+
+    def _overwrite(self, name, policy):
+        """既にあるファイルを上書きするか。「すべて中止」なら Cancelled。"""
+        act = policy[0]
+        if not act:
+            act, every = self._ask_overwrite(name)
+            if act == "cancel":
+                raise Cancelled
+            policy[0] = act if every else None
+        return act == "yes"
+
+    def _unpack_to_disk(self, v, path, e, arc, members, folder, policy):
+        """(ファイル数, 名前の変わったもの, 作った項目) を返す。失敗したら何も書かない。"""
+        size = lambda n: -(-n // v.csize)
+        renamed, added, count = [], [], 0
+        need = sum(size(m.size) for m in members if not m.is_dir)
+        if need > v.free_clusters():            # 上書きで空く分は、解凍したあとに実際に書いてみて判断する
+            same = 0 if folder else self._replaced(v, path, members)
+            if need > v.free_clusters() + same:
+                raise DiskError(f"ディスクの空きが足りません (解凍後 {human(need * v.csize)} / 空き {human(v.free_bytes)})。\n"
+                                f"「{osdep.OS_NAME} へ解凍」なら、ディスクの空きに関係なく取り出せます。")
+        dlg, step = self.progress(f"{e.name} を解凍しています", sum(m.size for m in members))
+        made, dirs = set(), {}
+
+        def into(d, parts, mtime=None):
+            """parts のフォルダーを (無ければ作って) 返す。書庫の名前と実際の名前が違ってもよいよう覚えておく。"""
+            for name in parts:
+                key = d, name.casefold()
+                if key not in dirs:
+                    old = v.find(d, name)
+                    if old and not old.is_dir:
+                        raise DiskError(f"「{name}」と同じ名前のファイルがあります")
+                    c = old.cluster if old else v.mkdir(d, name, mtime)
+                    if not old:
+                        note(d, name, next(x.name for x in v.list(d) if x.cluster == c and x.is_dir))
+                    dirs[key] = c
+                d = dirs[key]
+            return d
+
+        def note(d, name, got):
+            if got.casefold() != name.casefold():
+                renamed.append(f"{name} → {got}")
+            if d == top:
+                added.append(got)
+        try:
+            files = []                          # 全部を解凍して検査してから書き始める
+            for m in members:
+                QApplication.processEvents()
+                step(0, m.name)
+                files.append((m, None if m.is_dir else arc.read(m, step)))
+            with v.transaction():
+                top = base = self.resolve(v, path)
+                if folder:
+                    stem = os.path.splitext(e.short)[0] or "ARCHIVE"
+                    name, n = stem, 1
+                    while v.find(top, name):
+                        n += 1
+                        tail = f"_{n}"
+                        name = fat._cut_sjis(stem.encode("cp932", "replace"), 8 - len(tail)).decode("cp932") + tail
+                    base = into(top, (name,))
+                for m, data in files:
+                    if m.is_dir:
+                        into(base, m.path, m.mtime)
+                        continue
+                    d, name = into(base, m.path[:-1]), m.path[-1]
+                    old = v.find(d, name)
+                    if old and old.is_dir:
+                        raise DiskError(f"「{name}」と同じ名前のフォルダーがあります")
+                    if old and (d, name.casefold()) not in made and not self._overwrite(old.name, policy):
+                        continue
+                    got = v.write_file(d, name, data, m.mtime, m.attr & 0x27 or fat.ATTR_ARCHIVE)
+                    made.add((d, name.casefold()))
+                    count += 1
+                    if not old:
+                        note(d, name, got)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+        return count, renamed, added
 
     def _replaced(self, v, path, members):
         """members を path へ解凍すると上書きされるファイルが、今使っているクラスタの数。"""
@@ -1778,47 +1825,73 @@ class MainWindow(QMainWindow):
                 n += -(-x.size // v.csize) if x and not x.is_dir else 0
         return n
 
-    def unpack_to_pc(self, e, arc, members, dst):
-        """dst の中に書庫名の新しいフォルダーを作って解凍する (既にあるファイルは上書きしない)。"""
-        stem = safe_name(os.path.splitext(e.name)[0])
-        root, n = os.path.join(dst, stem), 1
-        while os.path.lexists(root):
-            n += 1
-            root = os.path.join(dst, f"{stem}({n})")
-        count = [0]
+    def _unpack_to_pc(self, e, arc, members, dst, folder, policy):
+        """dst へ解凍してファイル数を返す。隠しフォルダーに全部を解凍し終えてから、目的の場所へ移す。"""
+        dlg, step = self.progress(f"{e.name} を解凍しています", sum(m.size for m in members))
+        work = tempfile.mkdtemp(prefix=".disk98-", dir=dst)     # 移すだけで済むよう、同じ場所に作る
+        try:
+            root = os.path.join(work, "x")
+            os.mkdir(root)                      # mkdtemp と違い、普通のフォルダーと同じ権限になる
+            files, dirs = {}, []
+            for m in members:
+                step(0, m.name)
+                parts = tuple(map(safe_name, m.path))
+                p = os.path.join(root, *parts)
+                os.makedirs(p if m.is_dir else os.path.dirname(p), exist_ok=True)
+                if m.is_dir:
+                    dirs.append((parts, m.mtime))
+                    continue
+                data = arc.read(m, step)
+                with open(p, "wb") as f:
+                    f.write(data)
+                self._set_time(p, m.mtime)
+                files[osdep.path_key(p)] = parts
+            if folder:
+                stem = safe_name(os.path.splitext(e.name)[0])
+                for parts, t in reversed(dirs):
+                    self._set_time(os.path.join(root, *parts), t)
+                out, n = os.path.join(dst, stem), 1
+                while os.path.lexists(out):
+                    n += 1
+                    out = os.path.join(dst, f"{stem}({n})")
+                os.rename(root, out)
+                return len(files)
+            # 既にあるものとの重なりを全部確かめてから動かす
+            moves = []
+            for parts in files.values():
+                to = os.path.join(dst, *parts)
+                for i in range(1, len(parts)):
+                    q = os.path.join(dst, *parts[:i])
+                    if os.path.lexists(q) and not os.path.isdir(q):
+                        raise DiskError(f"「{parts[i - 1]}」と同じ名前のファイルがあります")
+                if os.path.isdir(to):
+                    raise DiskError(f"「{parts[-1]}」と同じ名前のフォルダーがあります")
+                if not os.path.lexists(to) or self._overwrite("/".join(parts), policy):
+                    moves.append((os.path.join(root, *parts), to))
+            new = []
+            for parts, t in dirs:
+                q = os.path.join(dst, *parts)
+                if not os.path.isdir(q):
+                    os.makedirs(q)
+                    new.append((q, t))
+            for a, b in moves:
+                os.makedirs(os.path.dirname(b), exist_ok=True)
+                os.replace(a, b)
+            for q, t in reversed(new):
+                self._set_time(q, t)
+            return len(moves)
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            shutil.rmtree(work, ignore_errors=True)
 
-        def work():
-            dlg, step = self.progress("解凍しています", sum(m.size for m in members))
+    @staticmethod
+    def _set_time(p, t):
+        if t:
             try:
-                os.mkdir(root)
-                try:
-                    times = []
-                    for m in members:
-                        step(0, m.name)
-                        p = os.path.join(root, *map(safe_name, m.path))
-                        os.makedirs(p if m.is_dir else os.path.dirname(p), exist_ok=True)
-                        if not m.is_dir:
-                            data = arc.read(m, step)
-                            with open(p, "wb") as f:
-                                f.write(data)
-                            count[0] += 1
-                        if m.mtime:
-                            times.append((p, m.mtime))
-                    for p, t in reversed(times):
-                        try:
-                            os.utime(p, (t.timestamp(),) * 2)
-                        except (OSError, ValueError, OverflowError):
-                            pass
-                except BaseException:
-                    shutil.rmtree(root, ignore_errors=True)     # 今作ったフォルダーだけを片付ける
-                    raise
-            finally:
-                dlg.close()
-                dlg.deleteLater()
-        if not self.guard(work):
-            return False
-        self.flash(f"{count[0]} 個のファイルを {root} へ解凍しました")
-        return True
+                os.utime(p, (t.timestamp(),) * 2)
+            except (OSError, ValueError, OverflowError):
+                pass
 
     def _tell_renamed(self, what, renamed):
         if renamed:
@@ -2287,8 +2360,10 @@ class MainWindow(QMainWindow):
     def _view_menu(self, pos: QPoint):
         m = QMenu(self)
         if self.selected():
-            if self.a_arc.isEnabled():
-                m.addActions([self.a_arc, self.a_unpack, self.a_unpackf, self.a_unpackp])
+            if self.a_unpackp.isEnabled():
+                if self.a_arc.isEnabled():
+                    m.addAction(self.a_arc)
+                m.addActions([self.a_unpack, self.a_unpackf, self.a_unpackp, self.a_unpackpf])
                 m.addSeparator()
             for a in (self.a_export, None, self.a_cut, self.a_copy, None, self.a_rename, self.a_delete, self.m_attr):
                 m.addSeparator() if a is None else m.addMenu(a) if isinstance(a, QMenu) else m.addAction(a)

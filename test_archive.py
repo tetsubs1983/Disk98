@@ -163,14 +163,14 @@ class Screen(unittest.TestCase):
     def test_here_and_folder(self):
         self.put("GAME.LZH", lzh((b"README.DOC", b"doc"), (b"DATA\\SUB\\A.BIN", b"bin"), ("ソ表.TXT".encode("cp932"), b"so")))
         self.assertTrue(self.w.a_arc.isEnabled() and self.w.a_unpack.isEnabled())
-        self.assertTrue(self.w.unpack("here"), self.log)
+        self.assertTrue(self.w.unpack(False, False), self.log)
         t = self.tree()
         self.assertEqual((t["README.DOC"], t["DATA\\SUB\\A.BIN"], t["ソ表.TXT"]), (b"doc", b"bin", b"so"))
         v = self.w.vol
         self.assertEqual(v.find(0, "README.DOC").mtime, datetime(1993, 1, 1, 14, 0))
         for want in ("GAME", "GAME_2"):
             self.w.refresh(["GAME.LZH"])
-            self.assertTrue(self.w.unpack("folder"), self.log)
+            self.assertTrue(self.w.unpack(False, True), self.log)
             self.assertEqual(self.tree()[want + "\\DATA\\SUB\\A.BIN"], b"bin")
         self.assertEqual((v.check(), self.log), ([], []))
 
@@ -179,15 +179,15 @@ class Screen(unittest.TestCase):
         self.put("X.LZH", lzh((b"A.TXT", b"new"), (b"B.TXT", b"b")))
         before = self.tree()
         self.answer = ("cancel", False)
-        self.assertFalse(self.w.unpack("here"))
+        self.assertFalse(self.w.unpack(False, False))
         self.assertEqual(self.tree(), before)
         self.answer = ("no", True)
         self.w.refresh(["X.LZH"])
-        self.assertTrue(self.w.unpack("here"))
+        self.assertTrue(self.w.unpack(False, False))
         self.assertEqual((self.tree()["A.TXT"], self.tree()["B.TXT"]), (b"old", b"b"))
         self.answer = ("yes", True)
         self.w.refresh(["X.LZH"])
-        self.assertTrue(self.w.unpack("here"))
+        self.assertTrue(self.w.unpack(False, False))
         self.assertEqual(self.tree()["A.TXT"], b"new")
 
     def test_all_or_nothing(self):
@@ -197,30 +197,93 @@ class Screen(unittest.TestCase):
         for name, data, why in (("BAD.LZH", bytes(bad), "CRC"), ("BIG.ZIP", zipped(("BIG", bytes(3 << 20))), "空きが足りません")):
             self.put(name, data)
             before = self.tree()
-            self.assertFalse(self.w.unpack("here"))
+            self.assertFalse(self.w.unpack(False, False))
             self.assertIn(why, self.log[-1])
             self.assertEqual(self.tree(), before)
         self.w.refresh(["BIG.ZIP"])         # 入りきらなくても、パソコンへなら解凍できる
-        r = self.w._open_archive()
-        self.assertTrue(self.w.unpack_to_pc(*r, r[1].members, self.tmp))
+        self.assertTrue(self.w.unpack(True, True, dst=self.tmp))
         self.assertEqual(os.path.getsize(os.path.join(self.tmp, "BIG", "BIG")), 3 << 20)
         self.w.refresh(["BAD.LZH"])
-        r = self.w._open_archive()
-        self.assertFalse(self.w.unpack_to_pc(*r, r[1].members, self.tmp))
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "BAD")))
+        files = os.listdir(self.tmp)
+        self.assertFalse(self.w.unpack(True, True, dst=self.tmp))
+        self.assertEqual(os.listdir(self.tmp), files)
 
     def test_to_pc(self):
         self.put("G.ZIP", zipped(("D/A.TXT", b"a"), ("CON", b"c")))
-        r = self.w._open_archive()
         for want in ("G", "G(2)"):
-            self.assertTrue(self.w.unpack_to_pc(*r, r[1].members, self.tmp))
+            self.assertTrue(self.w.unpack(True, True, dst=self.tmp), self.log)
             p = os.path.join(self.tmp, want, "D", "A.TXT")
             self.assertEqual(datetime.fromtimestamp(os.path.getmtime(p)), datetime(1993, 4, 5, 6, 7, 8))
             self.assertTrue(os.path.exists(os.path.join(self.tmp, want, "_CON")))
 
+    def test_to_pc_without_folder(self):
+        """サブフォルダーなし: 同じ名前は確かめ、中止なら 1 つも変えない。"""
+        self.put("G.ZIP", zipped(("N.TXT", b"n"), ("D/A.TXT", b"new"), ("E/", b"")))
+        out = os.path.join(self.tmp, "out")
+        a = os.path.join(out, "D", "A.TXT")
+        os.makedirs(os.path.dirname(a))
+
+        def read(p):
+            with open(p, "rb") as f:
+                return f.read()
+        with open(a, "wb") as f:
+            f.write(b"old")
+        self.answer = ("cancel", False)
+        self.assertFalse(self.w.unpack(True, False, dst=out))
+        self.assertEqual((read(a), os.listdir(out)), (b"old", ["D"]))
+        for act, want in (("no", b"old"), ("yes", b"new")):
+            self.answer = (act, True)
+            self.assertTrue(self.w.unpack(True, False, dst=out), self.log)
+            self.assertEqual((read(a), sorted(os.listdir(out))), (want, ["D", "E", "N.TXT"]))
+        os.remove(a)
+        os.mkdir(a)
+        self.assertFalse(self.w.unpack(True, False, dst=out))
+        self.assertIn("同じ名前のフォルダー", self.log[-1])
+
+    def test_several(self):
+        """複数の書庫: 壊れたものがあっても残りは解凍し、書庫でないものは飛ばす。"""
+        bad = bytearray(lzh((b"BAD.TXT", b"broken")))
+        bad[-3] ^= 1
+        v = self.w.vol
+        for n, d in (("A.LZH", lzh((b"README", b"a"), (b"A.TXT", b"a"))), ("B.LZH", bytes(bad)),
+                     ("C.ZIP", zipped(("README", b"c"), ("C.TXT", b"c"))), ("A.ZIP", zipped(("Z.TXT", b"z"))),
+                     ("NOTE.TXT", b"n")):
+            v.write_file(0, n, d)
+        every = ["A.LZH", "A.ZIP", "B.LZH", "C.ZIP", "NOTE.TXT"]
+        self.w.refresh(every)
+        self.assertFalse(self.w.a_arc.isEnabled())
+        self.assertTrue(self.w.a_unpack.isEnabled() and self.w.a_unpackpf.isEnabled())
+        self.log.clear()
+        self.assertFalse(self.w.unpack(False, True))
+        self.assertEqual(len(self.log), 1)
+        self.assertRegex(self.log[0], r"4 個のうち 1 個.*3 個は解凍済み(.|\n)*B\.LZH")
+        t = self.tree()
+        self.assertEqual({k for k in t if "TXT" in k or "README" in k},
+                         {"NOTE.TXT", "A\\README", "A\\A.TXT", "A_2\\Z.TXT", "C\\README", "C\\C.TXT"})
+        self.assertNotIn("B", t)
+        # サブフォルダーなしなら、書庫どうしで同じ名前のものを確かめる
+        self.w.refresh(["A.LZH", "C.ZIP"])
+        self.log.clear()
+        self.assertTrue(self.w.unpack(False, False))
+        self.assertEqual((self.log, self.tree()["README"]), (["README"], b"c"))
+        self.w.refresh(["A.LZH", "C.ZIP"])
+        out = os.path.join(self.tmp, "out")
+        os.mkdir(out)
+        self.assertTrue(self.w.unpack(True, True, dst=out))
+        self.assertEqual(sorted(os.listdir(out)), ["A", "C"])
+        self.assertEqual(v.check(), [])
+
+    def test_archive_replaced_midway(self):
+        """先の書庫の中身で次の書庫が置き換わっても、古い場所を読まない。"""
+        self.w.vol.write_file(0, "B.LZH", lzh((b"OLD", b"old")))
+        self.w.vol.write_file(0, "A.LZH", lzh((b"B.LZH", lzh((b"NEW", b"new")))))
+        self.w.refresh(["A.LZH", "B.LZH"])
+        self.assertTrue(self.w.unpack(False, False), self.log)
+        self.assertEqual((self.tree()["NEW"], "OLD" in self.tree()), (b"new", False))
+
     def test_long_names(self):
         self.put("L.ZIP", zipped(("Long folder/file one.text", b"1"), ("Long folder/file two.text", b"2")))
-        self.assertTrue(self.w.unpack("here"), self.log)
+        self.assertTrue(self.w.unpack(False, False), self.log)
         v = self.w.vol
         d, = [e for e in v.list(0) if e.is_dir]
         self.assertEqual({v.read_file(e) for e in v.list(d.cluster)}, {b"1", b"2"})
@@ -229,7 +292,8 @@ class Screen(unittest.TestCase):
 
     def test_dialog(self):
         self.put("S.ZIP", zipped(("A/", b""), ("A/X.TXT", b"x"), ("B.TXT", b"b" * 5000)))
-        e, arc = self.w._open_archive()
+        e, = self.w.selected()
+        arc = self.w._load_archive(self.w.vol, e)
         d = disk98.ArchiveDialog(self.w, e.name, arc, True)
         self.assertEqual(d.members(), arc.members)
         d.list.topLevelItem(0).setSelected(True)
@@ -239,10 +303,10 @@ class Screen(unittest.TestCase):
             app.processEvents()
             d.grab().save(os.path.join(SHOT, "archive.png"))
         d.close()
-        self.assertTrue(self.w.unpack("here", e, arc, d.members()))
+        self.assertTrue(self.w.unpack(False, False, [(e, arc, d.members())]))
         self.assertNotIn("B.TXT", self.tree())
         d = disk98.ArchiveDialog(self.w, e.name, arc, False)
-        self.assertEqual([b.isEnabled() for b in d.buttons.values()], [False, False, True])
+        self.assertEqual([b.isEnabled() for b in d.buttons.values()], [False, True])
 
     def test_repair_before_write(self):
         """目次に壊れた項目があれば、修復してから解凍する。"""
@@ -254,10 +318,10 @@ class Screen(unittest.TestCase):
             v.img.write(v._coff(d) + 64, v._pack(b"\1,;=    ???", 0x20, v.find(0, "F.TXT").cluster, 3000, None))
         acts, seen = ["cancel", "fix"], []
         self.w.ask_junk = lambda v, bad, writing=True: seen.append(bad) or acts.pop(0)
-        self.assertFalse(self.w.unpack("here"))
+        self.assertFalse(self.w.unpack(False, False))
         self.assertTrue(v.junk or v.serious_problems())
         self.w.refresh(["G.LZH"])
-        self.assertTrue(self.w.unpack("here"), self.log)
+        self.assertTrue(self.w.unpack(False, False), self.log)
         self.assertEqual((len(seen), v.check(), v.list(d)), (2, [], []))
         self.assertEqual((self.tree()["A.TXT"], self.tree()["F.TXT"]), (b"a", b"f" * 3000))
         self.assertTrue([f for f in os.listdir(self.tmp) if f.endswith(".bak")])
