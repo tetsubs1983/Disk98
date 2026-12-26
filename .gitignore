@@ -3,5 +3,6 @@ dist/
 __pycache__/
 *.pyc
 *.spec
+!installer/Disk98-mac.spec
 *.bak
 *.tmp

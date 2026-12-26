@@ -3,3 +3,6 @@
 *.iss text eol=crlf
 *.png binary
 *.ico binary
+testdata/** binary
+*.desktop text eol=lf
+*.sh text eol=lf

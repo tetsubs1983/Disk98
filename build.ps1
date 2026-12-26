@@ -26,6 +26,7 @@ VSVersionInfo(
 
 python -m PyInstaller --noconfirm --onedir --windowed --name Disk98 `
     --icon assets\Disk98.ico --version-file build\version_info.txt --add-data "assets\Disk98.ico;assets" `
+    --add-data "licenses;licenses" --add-data "LICENSE;licenses" `
     --distpath dist --workpath build --specpath . `
     --exclude-module tkinter --exclude-module numpy --exclude-module PIL `
     --exclude-module PyQt6.QtNetwork --exclude-module PyQt6.QtQml --exclude-module PyQt6.QtQuick `

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Disk98
+Comment=PC-98 の仮想ディスクを読み書きするファイラー
+Exec=disk98 %F
+Icon=disk98
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=PC-98;PC98;D88;HDI;NHD;FDI;
+StartupWMClass=Disk98

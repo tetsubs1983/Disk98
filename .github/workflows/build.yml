@@ -1,0 +1,195 @@
+name: テストとビルド
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2022             # Inno Setup 6 が入っている
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install PyQt6 pyinstaller pillow
+      - run: python run_tests.py
+      - run: python test_gui.py
+      - run: python test_archive.py
+      - run: python test_search.py
+      - name: ビルド
+        shell: powershell
+        run: |
+          $v = (Select-String -Path disk98.py -Pattern '^APP, VERSION = "Disk98", "(.*)"').Matches[0].Groups[1].Value
+          .\build.ps1 -Version $v
+          New-Item -ItemType Directory -Force out | Out-Null
+          Move-Item "..\Disk98_Setup_$v.exe" out\
+          "Windows: $(python --version)", (pip freeze) | Out-File -Encoding utf8 out\versions-windows.txt
+      - name: インストールして、ディスクを開く
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python installer\make_sample.py smoke.d88
+          $setup = (Get-Item out\Disk98_Setup_*.exe).FullName
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$env:RUNNER_TEMP\d98" -Wait -PassThru
+          if ($p.ExitCode) { throw "インストールに失敗: $($p.ExitCode)" }
+          $app = Start-Process "$env:RUNNER_TEMP\d98\Disk98.exe" -ArgumentList "`"$PWD\smoke.d88`"" -PassThru
+          Start-Sleep 15
+          if ($app.HasExited) { throw "アプリが終了しました: $($app.ExitCode)" }
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(10000)) { throw "終了しません" }
+          $lib = (Get-ItemProperty HKCU:\Software\Disk98\Disk98).library
+          Write-Output "library: $lib"
+          if ("$lib" -notmatch "smoke.d88") { throw "ディスクが開かれていません" }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Disk98-windows
+          path: out
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04             # 古めの glibc に合わせる
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb imagemagick fonts-noto-cjk libegl1 libgl1 libdbus-1-3 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+          pip install PyQt6 pyinstaller
+      - run: python run_tests.py
+      - run: mkdir shots && xvfb-run -a python test_gui.py shots
+      - run: xvfb-run -a python test_archive.py shots
+      - run: xvfb-run -a python test_search.py shots
+      - name: ビルド
+        run: |
+          ./build_linux.sh "$(sed -n 's/^APP, VERSION = "Disk98", "\(.*\)"/\1/p' disk98.py)"
+          mkdir out
+          mv dist/*.deb dist/*.tar.gz out/
+          (echo "Linux: $(python --version)"; pip freeze) > out/versions-linux.txt
+      - name: インストールして、ディスクを開く
+        run: |
+          python installer/make_sample.py smoke.d88
+          sudo apt-get install -y ./out/*.deb
+          desktop-file-validate /usr/share/applications/disk98.desktop || true
+          cat > smoke.sh <<'EOF'
+          disk98 "$PWD/smoke.d88" & P=$!
+          sleep 12
+          import -window root shots/app.png
+          kill -0 $P && kill $P
+          EOF
+          env -u LD_LIBRARY_PATH xvfb-run -a -s "-screen 0 1280x800x24" bash -e smoke.sh
+          cat ~/.config/Disk98/Disk98.conf
+          grep -q smoke.d88 ~/.config/Disk98/Disk98.conf
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shots-linux
+          path: shots
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Disk98-linux
+          path: out
+          if-no-files-found: error
+
+  mac:
+    name: Mac (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, arch: arm64}
+          - {os: macos-15-intel, arch: x86_64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install PyQt6 pyinstaller pillow
+      - run: python run_tests.py
+      - run: mkdir shots && python test_gui.py shots
+      - run: python test_mac.py shots
+      - run: python test_archive.py shots
+      - run: python test_search.py shots
+      - name: ビルド
+        run: |
+          ./build_mac.sh "$(sed -n 's/^APP, VERSION = "Disk98", "\(.*\)"/\1/p' disk98.py)"
+          mkdir out
+          mv dist/*.dmg out/
+          (echo "Mac ${{ matrix.arch }}: $(python --version)"; pip freeze) > out/versions-mac-${{ matrix.arch }}.txt
+      - name: 完成したアプリでディスクを開く
+        run: |
+          python installer/make_sample.py smoke.d88
+          open -a "$PWD/dist/Disk98.app" smoke.d88
+          sleep 15
+          screencapture -x shots/app.png || true
+          pgrep -x Disk98
+          osascript -e 'quit app "Disk98"' || true      # Qt は「キャンセル」と答えてから自分で終了する
+          sleep 3
+          if pgrep -x Disk98; then echo "終了しません"; exit 1; fi
+          defaults read com.disk98.Disk98 | tee prefs.txt
+          grep -q smoke.d88 prefs.txt
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shots-${{ matrix.arch }}
+          path: shots
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Disk98-mac-${{ matrix.arch }}
+          path: out
+          if-no-files-found: error
+
+  release:
+    name: 公開
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: Disk98-*
+          path: files
+          merge-multiple: true
+      - name: Releases に載せる
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -qF "\"Disk98\", \"${TAG#v}\"" disk98.py
+          grep -qF "${TAG#v}" RELEASE_NOTES.md
+          cd files
+          cat versions-*.txt > BUILD_VERSIONS.txt
+          rm versions-*.txt
+          ls -l
+          [ "$(ls *.exe *.dmg *.deb *.tar.gz | wc -l)" = 5 ]
+          sha256sum * > SHA256SUMS.txt
+          # GitHub の画面で公開した場合はリリースが先にできているので、ファイルと説明を足す
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+            gh release edit "$TAG" --title "Disk98 ${TAG#v}" --notes-file ../RELEASE_NOTES.md
+          else
+            gh release create "$TAG" * --verify-tag --title "Disk98 ${TAG#v}" --notes-file ../RELEASE_NOTES.md
+          fi
