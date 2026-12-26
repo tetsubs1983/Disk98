@@ -21,6 +21,16 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 ファイル一覧と左のツリーのどちらからも、ドラッグ&ドロップで出し入れできます。ツリーのディスク名をドラッグすると、中身全部がディスク名のフォルダーになって取り出されます。
 
+## ファイル検索
+
+`Ctrl+F` で、フォルダーの中までまとめて探せます。範囲は、今のフォルダー以下・ディスク全体・開いているすべてのディスクから選べます。
+
+- `*.LZH` 拡張子で探す、`GAME?.*` 名前で探す (`?` は 1 文字)、`*.*` すべて
+- `README` のように `*` も `?` も無ければ、名前の一部として探す
+- `*.LZH *.ZIP` のように空白か `;` で区切ると、どれかに合うものを探す。大文字と小文字は区別しない
+
+結果をダブルクリックするとその場所へ移動し、選んだものをまとめてパソコンへ取り出すこともできます。
+
 ## 書庫の解凍
 
 ディスクの中の LZH / LZS / ZIP を、エミュレーターを使わずに解凍できます。ダブルクリックで中身の一覧、右クリックか「書庫」メニューから解凍します。
@@ -78,8 +88,8 @@ python disk98.py
 
 ## 開発
 
-- `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`d98core/archive.py` 書庫、`disk98.py` 画面、`osdep.py` Windows と Mac の違い
-- `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作、`python test_archive.py` 書庫
+- `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`d98core/archive.py` 書庫、`d98core/search.py` 検索、`disk98.py` 画面、`osdep.py` Windows と Mac の違い
+- `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作、`python test_archive.py` 書庫、`python test_search.py` 検索
 - `.\build.ps1 -Version 1.3.0` でインストーラーを 1 つ上のフォルダーに作る
   (`pip install pyinstaller pillow` と [Inno Setup 6](https://jrsoftware.org/isinfo.php) が必要)
 - `./build_mac.sh 1.3.0` で Mac 用の `.dmg` を `dist` に作る (`pip install pyinstaller pillow` が必要)。GitHub Actions でも作られる

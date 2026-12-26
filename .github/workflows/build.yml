@@ -25,6 +25,7 @@ jobs:
       - run: python run_tests.py
       - run: python test_gui.py
       - run: python test_archive.py
+      - run: python test_search.py
 
   mac:
     name: Mac (${{ matrix.arch }})
@@ -46,6 +47,7 @@ jobs:
       - run: mkdir shots && python test_gui.py shots
       - run: python test_mac.py shots
       - run: python test_archive.py shots
+      - run: python test_search.py shots
       - name: ビルド
         run: ./build_mac.sh "$(sed -n 's/^APP, VERSION = "Disk98", "\(.*\)"/\1/p' disk98.py)"
       - name: 完成したアプリでディスクを開く
