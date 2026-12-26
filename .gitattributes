@@ -3,4 +3,5 @@
 *.iss text eol=crlf
 *.png binary
 *.ico binary
+testdata/** binary
 *.sh text eol=lf

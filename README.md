@@ -21,6 +21,17 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 ファイル一覧と左のツリーのどちらからも、ドラッグ&ドロップで出し入れできます。ツリーのディスク名をドラッグすると、中身全部がディスク名のフォルダーになって取り出されます。
 
+## 書庫の解凍
+
+ディスクの中の LZH / LZS / ZIP を、エミュレーターを使わずに解凍できます。ダブルクリックで中身の一覧、右クリックか「書庫」メニューから解凍します。
+解凍先は、同じフォルダー・新しいフォルダー・パソコン側から選べます。
+
+- LZH: LHarc の `lh1`、LHA の `lh0` `lh4`〜`lh7`。LArc の `lzs` `lz4` `lz5`
+- ZIP: PKZIP 1.x の Shrink / Reduce / Implode と、2.x 以降の無圧縮 / Deflate
+- 自己解凍形式 (EXE / COM) は、プログラムを動かさずに中の書庫だけを読む (右クリックから)
+- Shift_JIS の名前、日時、属性、フォルダーを復元。CRC が合わないものが 1 つでもあれば何も書かない
+- できないこと: 圧縮、パスワード付き、分割された書庫、`lh2` `lh3` `lhx` と LHARK の `lh7`、ARJ / RAR など
+
 ## 開けないディスクの修復
 
 開けないイメージは原因を調べ、直せるものは確認のうえで修復します。修復したコピーを作るか、元のファイルを直すかを選べます。
@@ -29,6 +40,8 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 - HD の区画表の破損、HDI / NHD のヘッダの破損や構造欄の間違い → 作り直す
 - フロッピーの構造情報 (BPB) や FAT の先頭の破損 → 標準の値や予備の FAT から戻す
 - 途中で切れたフロッピー、余分なデータ、FDI ヘッダの破損、拡張子の間違い → 正しい形式に作り直す
+
+開けるディスクでも、フォルダーの一覧に別のデータが混ざっているときは、書き込む前か「ディスクを検査」で知らせ、壊れた項目だけを一覧から外せます。
 
 N88-BASIC やゲーム独自形式のように、データはあるが FAT ではないディスクには何もしません。
 
@@ -65,8 +78,8 @@ python disk98.py
 
 ## 開発
 
-- `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`disk98.py` 画面、`osdep.py` Windows と Mac の違い
-- `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作
+- `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`d98core/archive.py` 書庫、`disk98.py` 画面、`osdep.py` Windows と Mac の違い
+- `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作、`python test_archive.py` 書庫
 - `.\build.ps1 -Version 1.3.0` でインストーラーを 1 つ上のフォルダーに作る
   (`pip install pyinstaller pillow` と [Inno Setup 6](https://jrsoftware.org/isinfo.php) が必要)
 - `./build_mac.sh 1.3.0` で Mac 用の `.dmg` を `dist` に作る (`pip install pyinstaller pillow` が必要)。GitHub Actions でも作られる

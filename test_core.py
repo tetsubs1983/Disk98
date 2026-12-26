@@ -774,5 +774,73 @@ class MacNames(Base):
         self.assertEqual(fat.encode_name("\u304b\u3099.TXT"), ("\u304c".encode("cp932").ljust(8) + b"TXT", True))
 
 
+class JunkEntries(Base):
+    """目次の一部が別のデータになったフォルダーの検査と修復。"""
+    TEXT = b"\x01XY^_ 0,15,115.,0,\r\n;\xbd\xc4\xde\xd7\xd1; v:8 0,2500,0.,4,"
+
+    def make(self, bits=16):
+        spec = {16: (600, 8, 17, 512, 1, 16, 1024, 2, 0x11), 32: (1200, 8, 17, 512, 1, 32, 512, 1, 0x61)}[bits]
+        body, _ = make_fat_hd(*spec)
+        p = self.put("j.nhd", nhd(body, *spec[:4]))
+        v = self.vol(p)
+        data = {}
+        a = v.mkdir(0, "DATA")
+        d = v.mkdir(a, "D")
+        for i in range(12):
+            data[f"F{i}.TXT"] = os.urandom(3000 + i)
+            v.write_file(0, f"F{i}.TXT", data[f"F{i}.TXT"])
+        v.write_file(d, "KEEP.TXT", b"keep")
+        v.write_file(v.mkdir(d, "SUB"), "IN.TXT", b"in")
+        self.assertEqual(v.check(), [])
+        self.assertEqual(v.junk, {})
+        return p, v, a, d, data
+
+    def after(self, v, data, d):
+        v.remove_junk()
+        self.assertEqual(v.serious_problems(), [])
+        self.assertEqual(v.junk, {})
+        self.assertEqual([e.name for e in v.list(d)], ["KEEP.TXT", "SUB"])
+        self.assertEqual(v.read_file(v.find(d, "KEEP.TXT")), b"keep")
+        self.assertEqual([e.name for e in v.list(v.find(d, "SUB").cluster)], ["IN.TXT"])
+        for n, b in data.items():
+            self.assertEqual(v.read_file(v.find(0, n)), b)
+
+    def test_tail(self):
+        for bits in (16, 32):
+            _, v, a, d, data = self.make(bits)
+            with v.transaction():
+                size = v.csize - 128
+                junk = bytearray((self.TEXT * 60)[:size])
+                junk[0:32] = v._pack(b"\x01\x02,;    ???", 0x20, v.find(0, "F3.TXT").cluster, 3003, None)   # 正常なファイルを指す
+                v.img.write(v._coff(d) + 128, bytes(junk))
+            bad = v.serious_problems()
+            self.assertEqual(len(bad), 1, bad)
+            self.assertIn("/DATA/D", bad[0])
+            self.after(v, data, d)
+
+    def test_shared_cluster(self):
+        """目次の続きがほかのファイルと同じクラスタなら、そのファイルには触らない。"""
+        _, v, a, d, data = self.make()
+        body = (self.TEXT * 60)[:v.csize]
+        v.write_file(0, "MUSIC.TXT", body)
+        data["MUSIC.TXT"] = body
+        with v.transaction():
+            v._set(d, v.find(0, "MUSIC.TXT").cluster)
+            v.img.write(v._coff(d) + 128, (self.TEXT * 60)[:v.csize - 128])
+        self.assertTrue(v.serious_problems() and v.junk)
+        v.remove_junk()
+        self.assertEqual(v.serious_problems(), [])
+        d = v.find(a, "D").cluster
+        self.after(v, data, d)
+
+    def test_odd_but_sound_names(self):
+        """飾りの名前などは、つじつまが合っていれば壊れているとしない。"""
+        _, v, a, d, data = self.make()
+        with v.transaction():
+            v.img.write(v.find(0, "F1.TXT").slots[-1], b"\x86\x01+,=;  ???")
+        self.assertEqual(v.serious_problems(), [])
+        self.assertEqual(v.junk, {})
+
+
 if __name__ == "__main__":
     unittest.main()

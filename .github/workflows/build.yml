@@ -2,7 +2,7 @@ name: テストと Mac 版のビルド
 
 on:
   push:
-    branches: [main, mac-support]
+    branches: [main, mac-support, archive-extract]
   pull_request:
   workflow_dispatch:
 
@@ -24,6 +24,7 @@ jobs:
       - run: pip install PyQt6
       - run: python run_tests.py
       - run: python test_gui.py
+      - run: python test_archive.py
 
   mac:
     name: Mac (${{ matrix.arch }})
@@ -44,6 +45,7 @@ jobs:
       - run: python run_tests.py
       - run: mkdir shots && python test_gui.py shots
       - run: python test_mac.py shots
+      - run: python test_archive.py shots
       - name: ビルド
         run: ./build_mac.sh "$(sed -n 's/^APP, VERSION = "Disk98", "\(.*\)"/\1/p' disk98.py)"
       - name: 完成したアプリでディスクを開く

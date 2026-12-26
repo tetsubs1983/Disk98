@@ -238,6 +238,10 @@ def encode_name(name: str):
     return raw, exact
 
 
+def _printable(name):
+    return "".join("・" if ch < " " or ch in "\x7f\ufffd" else ch for ch in name)
+
+
 def _cut_sjis(b: bytes, limit):
     out = b""
     for ch in b.decode("cp932", "replace"):
@@ -686,6 +690,84 @@ class Volume:
                 yield from self.walk(k, path)
 
     # ---- 検査 ----
+    junk: dict = {}             # 検査で見つけた壊れた項目 {フォルダーの先頭クラスタ: (表示名, [Entry])}
+    _shared: set = set()
+
+    @staticmethod
+    def _odd_name(e: Entry):
+        """MS-DOS では付けられない名前か (飾りの名前のこともあるので、これだけでは壊れているとしない)。"""
+        raw = b"\xE5" + e.raw[1:11] if e.raw[0] == 5 else e.raw[:11]
+        if raw[0] == 0x20:
+            return True
+        for part in (raw[:8], raw[8:]):
+            try:
+                t = part.decode("cp932")
+            except UnicodeDecodeError:
+                return True
+            if any(ch != " " and (ch in BAD_CHARS or ch < " " or ch == "\x7f") for ch in t):
+                return True
+        return False
+
+    def _bad_entry(self, e: Entry):
+        """クラスタや大きさのつじつまが合わない項目か。"""
+        if e.attr & ATTR_VOLUME:
+            return bool(e.cluster or e.size)
+        if not e.cluster:
+            return e.is_dir or e.size > 0
+        try:
+            n = len(self.chain(e.cluster))
+        except DiskError:
+            return True
+        if e.is_dir:
+            return e.size != 0 or self.img.read(self._coff(e.cluster), 11) != b".".ljust(11)
+        return n != -(-e.size // self.csize)
+
+    def remove_junk(self):
+        """直前の検査で見つけた壊れた項目を目次から外す。
+
+        壊れた項目が指すクラスタは正常なファイルのものかもしれないので、解放も変更もしない。
+        """
+        with self.transaction():
+            for d, (path, junk) in self.junk.items():
+                fixed_root = d == 0 and self.bits != 32
+                clusters = [] if fixed_root else self.chain(d or self.bpb.root_cluster)
+                dots = d == 0 or self.img.read(self._coff(d), 11) == b".".ljust(11)
+                if dots and not self._shared & set(clusters):
+                    for e in junk:
+                        self._drop_slots(e)
+                elif d == 0:
+                    raise DiskError("ルートフォルダがほかのファイルと重なっているため、修復できません")
+                else:
+                    self._rebuild_dir(d, path, {e.slots[-1] for e in junk})
+        self.junk = {}
+
+    def _rebuild_dir(self, d, path, skip):
+        """目次がほかのファイルと重なっているか先頭が失われたフォルダーを、残せる項目だけで別の場所に作り直す。"""
+        up, me = 0, None
+        for name in path.strip("/").split("/"):
+            me = next((e for e in self.list(up) if _printable(e.name) == name and e.is_dir), None)
+            if not me:
+                raise DiskError(f"{path}: 修復できません")
+            parent, up = up, me.cluster
+        if me.cluster != d:
+            raise DiskError(f"{path}: 修復できません")
+        keep = [e for e in self._entries(d) if e.raw[0] != 0x2E and e.slots[-1] not in skip]
+        new = self._alloc(-(-(len(keep) + 2) * 32 // self.csize))
+        body = (self._pack(b".".ljust(11), ATTR_DIR, new[0], 0, me.mtime)
+                + self._pack(b"..".ljust(11), ATTR_DIR, parent, 0, me.mtime) + b"".join(e.raw for e in keep))
+        body = body.ljust(len(new) * self.csize, b"\0")
+        for i, c in enumerate(new):
+            self.img.write(self._coff(c), body[i * self.csize:(i + 1) * self.csize])
+        for e in keep:                  # 子フォルダーの「..」を新しい場所へ向ける
+            if e.is_dir and self.img.read(self._coff(e.cluster) + 32, 11) == b"..".ljust(11):
+                self._point(self._coff(e.cluster) + 32, new[0])
+        self._point(me.slots[-1], new[0])
+
+    def _point(self, pos, c):
+        self.img.write(pos + 26, struct.pack("<H", c & 0xFFFF))
+        if self.bits == 32:
+            self.img.write(pos + 20, struct.pack("<H", c >> 16))
+
     def check(self) -> list[str]:
         """整合性を調べて問題点を返す。ディスクは変更しない。"""
         out, owner = [], {}
@@ -701,6 +783,7 @@ class Volume:
                     out.append(f"{name}: FAT が循環しています")
                     return n
                 if c in owner:
+                    self._shared.add(c)
                     out.append(f"{name}: 「{owner[c]}」とクラスタ {c} を共有しています (クロスリンク)")
                     return n
                 seen.add(c)
@@ -719,29 +802,57 @@ class Volume:
                 out.append(f"{path}: 階層が深すぎます")
                 return
             try:
-                items = self.list(d)
+                items = list(self._entries(d))
             except DiskError as e:
                 out.append(f"{path or '/'}: {str(e).splitlines()[0]}")
                 return
-            names = set()
+            names, junk = set(), []
             for e in items:
-                p = f"{path}/{e.name}"
+                if e.raw[0] == 0x2E:
+                    continue
+                odd, bad = self._odd_name(e), self._bad_entry(e)
+                if (bad and (odd or junk or e.attr & 0xC0)) or (odd and (junk or e.attr & 0xC0)):
+                    junk.append(e)
+                    continue
+                if e.attr & ATTR_VOLUME:
+                    continue
+                if odd:                 # 名前だけがおかしいものは、ほかのファイルを全部見てから決める
+                    later.append((d, path, depth, e))
+                    continue
+                p = f"{path}/{_printable(e.name)}"
                 if e.raw[:11] in names:
                     out.append(f"{p}: 同じ名前が重複しています")
                 names.add(e.raw[:11])
-                before = len(out)
-                n = use(p, e.cluster) if e.cluster else 0
-                if e.is_dir:
-                    if not e.cluster:
-                        out.append(f"{p}: フォルダの実体がありません")
-                    elif len(out) == before:
-                        scan(e.cluster, p, depth + 1)
-                elif len(out) == before and n != -(-e.size // self.csize):
-                    out.append(f"{p}: サイズ {e.size:,} と使用クラスタ数 {n} が合いません")
+                entry(e, p, depth)
+            if junk:
+                self.junk[d] = path or "/", junk
 
+        def entry(e, p, depth):
+            before = len(out)
+            n = use(p, e.cluster) if e.cluster else 0
+            if e.is_dir:
+                if not e.cluster:
+                    out.append(f"{p}: フォルダの実体がありません")
+                elif len(out) == before:
+                    scan(e.cluster, p, depth + 1)
+            elif len(out) == before and n != -(-e.size // self.csize):
+                out.append(f"{p}: サイズ {e.size:,} と使用クラスタ数 {n} が合いません")
+
+        self.junk, self._shared, later = {}, set(), []
         if self.bits == 32:
             use("(ルート)", self.bpb.root_cluster)
         scan(0, "", 0)
+        while later:
+            d, path, depth, e = later.pop(0)
+            try:
+                hit = e.cluster and any(c in owner for c in self.chain(e.cluster))
+            except DiskError:
+                hit = False
+            if hit:
+                self.junk.setdefault(d, (path or "/", []))[1].append(e)
+            else:
+                entry(e, f"{path}/{_printable(e.name)}", depth)
+        out[:0] = [f"フォルダー「{p}」の目次に、壊れた項目が {len(es)} 個あります" for p, es in self.junk.values()]
         lost = sum(1 for c in range(2, self.nclus + 2)
                    if c not in owner and self.get(c) != 0 and not self._is_bad(self.get(c)))
         if lost:
