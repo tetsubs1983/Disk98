@@ -142,9 +142,14 @@ class Screen(unittest.TestCase):
         self.fd = os.path.join(self.tmp, "a.d88")
         images.write_new_file(self.fd, images.build_floppy("d88", geo, format_floppy(geo, ""), ""))
         self.w = disk98.MainWindow(QSettings(os.path.join(self.tmp, "s.ini"), QSettings.Format.IniFormat))
-        self.addCleanup(self.w.close)
+        self.addCleanup(self.finish)
         self.w.show()
         self.w.open_paths([self.fd])
+
+    def finish(self):
+        self.w.close()
+        self.w.mounts.clear()           # 閉じたあとに動く「他のソフトの更新」の確認が、消えたファイルを見に行かないように
+        app.processEvents()
 
     def put(self, name, data):
         self.w.vol.write_file(0, name, data)
