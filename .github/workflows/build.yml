@@ -2,7 +2,7 @@ name: テストとビルド
 
 on:
   push:
-    branches: [main, archive-extract]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
           Move-Item "..\Disk98_Setup_$v.exe" out\
           "Windows: $(python --version)", (pip freeze) | Out-File -Encoding utf8 out\versions-windows.txt
       - name: インストールして、ディスクを開く
-        shell: powershell
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           python installer\make_sample.py smoke.d88
