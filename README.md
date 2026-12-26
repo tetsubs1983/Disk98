@@ -117,7 +117,7 @@ python disk98.py
 - `.\build.ps1 -Version 1.4.0` でインストーラーを 1 つ上のフォルダーに作る
   (`pip install pyinstaller pillow` と [Inno Setup 6](https://jrsoftware.org/isinfo.php) が必要)
 - `./build_mac.sh 1.4.0` で Mac 用の `.dmg`、`./build_linux.sh 1.4.0` で Linux 用の `.deb` と `.tar.gz` を `dist` に作る (`pip install pyinstaller` が必要。Mac は `pillow` も)
-- `v1.4.0` のようなタグを付けると、GitHub Actions が全部の OS でテストとビルドをして、`RELEASE_NOTES.md` の内容で公開する
+- `v1.4.0` のようなタグを付けるか、GitHub の画面で同じ名前のリリースを作ると、GitHub Actions が全部の OS でテストとビルドをして、`RELEASE_NOTES.md` の内容で公開する
 
 イメージ形式の仕様は [NP2kai](https://github.com/AZO234/NP2kai) のソースを参考に調べました (コードは含みません)。
 

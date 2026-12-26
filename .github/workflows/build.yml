@@ -186,4 +186,10 @@ jobs:
           ls -l
           [ "$(ls *.exe *.dmg *.deb *.tar.gz | wc -l)" = 5 ]
           sha256sum * > SHA256SUMS.txt
-          gh release create "$TAG" * --verify-tag --title "Disk98 ${TAG#v}" --notes-file ../RELEASE_NOTES.md
+          # GitHub の画面で公開した場合はリリースが先にできているので、ファイルと説明を足す
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+            gh release edit "$TAG" --title "Disk98 ${TAG#v}" --notes-file ../RELEASE_NOTES.md
+          else
+            gh release create "$TAG" * --verify-tag --title "Disk98 ${TAG#v}" --notes-file ../RELEASE_NOTES.md
+          fi
