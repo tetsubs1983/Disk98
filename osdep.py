@@ -1,4 +1,4 @@
-"""OS ごとの違い (Windows / macOS) をまとめたもの。"""
+"""OS ごとの違い (Windows / macOS / Linux) をまとめたもの。"""
 import os
 import re
 import subprocess
@@ -7,11 +7,12 @@ import unicodedata
 
 from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import QFont, QPen, QPolygonF
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 MAC = sys.platform == "darwin"
-OS_NAME = "Mac" if MAC else "Windows"
-REVEAL_TEXT = "Finder で表示" if MAC else "エクスプローラーで場所を開く"
+WINDOWS = sys.platform == "win32"
+OS_NAME = "Mac" if MAC else "Windows" if WINDOWS else "Linux"
+REVEAL_TEXT = "Finder で表示" if MAC else "エクスプローラーで場所を開く" if WINDOWS else "ファイルのある場所を開く"
 # Finder に合わせて、Mac では Option を押しながらのドラッグを複写にする (Qt の Control は Mac では Command)
 COPY_KEY = Qt.KeyboardModifier.AltModifier if MAC else Qt.KeyboardModifier.ControlModifier
 # Windows と違う操作にするキー。ほかの Ctrl+ は Qt が Command に読み替える
@@ -40,18 +41,32 @@ def is_junk(name):
 
 
 def reveal(path):
-    subprocess.Popen(["open", "-R", path] if MAC else f'explorer /select,"{path}"')
+    if MAC:
+        subprocess.Popen(["open", "-R", path])
+    elif WINDOWS:
+        subprocess.Popen(f'explorer /select,"{path}"')
+    else:
+        # PyInstaller が変えたライブラリの場所を、呼び出すソフトには引き継がない
+        env = dict(os.environ)
+        old = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        env.pop("LD_LIBRARY_PATH", None) if old is None else env.update(LD_LIBRARY_PATH=old)
+        try:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)], env=env)
+        except FileNotFoundError:
+            QMessageBox.warning(None, "Disk98", f"フォルダーを開くソフト (xdg-open) がありません。\n\n{path}")
 
 
 def ui_font():
-    """画面の文字。Mac はシステム標準のまま使う。"""
-    return None if MAC else QFont("Yu Gothic UI", 9)
+    """画面の文字。Windows 以外はシステム標準のまま使う。"""
+    return QFont("Yu Gothic UI", 9) if WINDOWS else None
 
 
 def mono_font():
     f = QFont("MS Gothic")
     if MAC:
         f.setFamilies(["Osaka-Mono", "Menlo", "Hiragino Sans"])
+    elif not WINDOWS:
+        f.setFamilies(["Noto Sans Mono CJK JP", "IPAGothic", "VL Gothic", "TakaoGothic", "monospace"])
     f.setStyleHint(QFont.StyleHint.Monospace)
     f.setPointSize(12 if MAC else 10)
     return f

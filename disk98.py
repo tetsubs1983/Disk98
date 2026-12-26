@@ -25,7 +25,7 @@ from d98core import archive, fat, images, repair, search
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.3.0"
+APP, VERSION = "Disk98", "1.4.0"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -2575,7 +2575,9 @@ class MainWindow(QMainWindow):
         QMessageBox.about(self, APP, f"<b>{APP} {VERSION}</b><p>PC-98 エミュレーターの仮想ディスクを読み書きするファイラー</p>"
                           "<p>FD: D88 / FDI / HDM・XDF などのベタ / NFD / FDD (Virtual98) / DCP・DCU / DIM<br>"
                           "HD: HDI / NHD / THD / HDD (Virtual98) / SLH / HDS・HDN / VHD</p>"
-                          "<p>エミュレーターで使用中のディスクには書き込まないでください。</p>")
+                          "<p>エミュレーターで使用中のディスクには書き込まないでください。</p>"
+                          "<p><small>ソースコードは MIT License。配布しているアプリは PyQt6 / Qt を含むため GPL v3 で提供します (無保証)。<br>"
+                          "<a href='https://github.com/tetsubs1983/Disk98'>https://github.com/tetsubs1983/Disk98</a></small></p>")
 
     # ---- メニュー ----
     def _view_menu(self, pos: QPoint):

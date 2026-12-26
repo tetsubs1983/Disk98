@@ -1,9 +1,9 @@
 #!/bin/bash
 # Disk98 の Mac 版のビルド: アイコン生成 → PyInstaller (.app) → .dmg
-# 使い方: ./build_mac.sh 1.3.0     (pip install PyQt6 pyinstaller pillow が必要。動かした Mac と同じ CPU 用になる)
+# 使い方: ./build_mac.sh 1.4.0     (pip install PyQt6 pyinstaller pillow が必要。動かした Mac と同じ CPU 用になる)
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="${1:?バージョンを指定してください (例: ./build_mac.sh 1.3.0)}"
+VERSION="${1:?バージョンを指定してください (例: ./build_mac.sh 1.4.0)}"
 grep -qF "\"Disk98\", \"$VERSION\"" disk98.py || { echo "disk98.py の VERSION が $VERSION ではありません" >&2; exit 1; }
 mkdir -p build
 python3 assets/make_icon.py

@@ -10,7 +10,8 @@ with open(os.path.join(SPECPATH, "Disk98.iss"), encoding="utf-8-sig") as f:
 assert exts
 
 a = Analysis([os.path.join(root, "disk98.py")], pathex=[root],
-             datas=[(os.path.join(root, "assets", "Disk98.ico"), "assets")],
+             datas=[(os.path.join(root, "assets", "Disk98.ico"), "assets"),
+                    (os.path.join(root, "licenses"), "licenses"), (os.path.join(root, "LICENSE"), "licenses")],
              excludes=["tkinter", "numpy", "PIL", "PyQt6.QtNetwork", "PyQt6.QtQml", "PyQt6.QtQuick",
                        "PyQt6.QtWebEngineCore", "PyQt6.QtMultimedia", "PyQt6.QtPdf", "PyQt6.QtSvg"])
 exe = EXE(PYZ(a.pure), a.scripts, exclude_binaries=True, name="Disk98", console=False)
