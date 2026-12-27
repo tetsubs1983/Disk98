@@ -309,6 +309,38 @@ del m.load
 w.detect_changes()
 assert "LATER.TXT" in names(w)
 
+# 形式を選んで保存: 表せない形式は選べず、理由が出る
+dlg = disk98.SaveAsDialog(w, w.vol.img, "a.d88")
+rows = {it.data(0, Qt.ItemDataRole.UserRole)[0]: it for it in map(dlg.list.topLevelItem, range(dlg.list.topLevelItemCount()))}
+assert set(rows) == set(images.FD_SAVE) and not any(it.isDisabled() for it in rows.values())
+dlg.list.setCurrentItem(rows["dcp"])
+assert dlg.kind == "dcp" and [dlg.ext.itemText(i) for i in range(dlg.ext.count())] == [".dcp", ".dcu"] and dlg.ok.isEnabled()
+if shot:
+    dlg.show()
+    app.processEvents()
+    dlg.grab().save(os.path.join(shot, "saveas.png"))
+dlg.deleteLater()
+picked = os.path.join(tmp, "picked.dcu")
+
+
+def choose(self):
+    self.list.setCurrentItem(next(self.list.topLevelItem(i) for i in range(self.list.topLevelItemCount())
+                                  if self.list.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole)[0] == "dcp"))
+    self.ext.setCurrentIndex(1)
+    self.reopen.setChecked(True)
+    return disk98.QDialog.DialogCode.Accepted
+
+
+real = disk98.SaveAsDialog.exec, disk98.QFileDialog.getSaveFileName
+disk98.SaveAsDialog.exec = choose
+disk98.QFileDialog.getSaveFileName = staticmethod(lambda *a: (picked, ""))
+back = w.vol
+w.convert()
+disk98.SaveAsDialog.exec, disk98.QFileDialog.getSaveFileName = real
+assert w.vol.mount.path == picked and "BYEMU.TXT" in names(w), log
+w._unmount(w.vol.mount)
+w.navigate(back, ())
+
 # 形式変換して開く・閉じる
 conv = os.path.join(tmp, "conv.fdi")
 assert w.convert_to(w.vol.img, conv)
@@ -395,7 +427,7 @@ while w.mounts:
     w.close_current()
 assert w.vol is None and w.stack.currentIndex() == 0
 want = [x["path"] for x in w.library.items]
-assert want[0] == os.path.join(tmp, "multi.d88") and set(want) == {fd, hd, conv, os.path.join(tmp, "multi.d88")}, want
+assert want[0] == os.path.join(tmp, "multi.d88") and set(want) == {fd, hd, conv, picked, os.path.join(tmp, "multi.d88")}, want
 w.close()
 
 # 再起動しても一覧が残り、そこから開ける。無いファイルは外せる
@@ -421,9 +453,9 @@ w.open_library([conv])
 assert conv not in [x["path"] for x in lib.items]
 w.show_library(True)
 lib.table.clearSelection()
-next(t for t in map(lib.table.topLevelItem, range(3)) if t.text(0) == "dos.nhd").setSelected(True)
+next(t for t in map(lib.table.topLevelItem, range(lib.table.topLevelItemCount())) if t.text(0) == "dos.nhd").setSelected(True)
 lib.remove_selected()
-assert len(lib.items) == 2 and os.path.exists(hd)
+assert len(lib.items) == 3 and os.path.exists(hd)
 w.close()
 
 # 1.0 の「最近使ったディスク」を引き継ぐ

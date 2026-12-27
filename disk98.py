@@ -25,7 +25,7 @@ from d98core import archive, fat, images, repair, search
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.4.1"
+APP, VERSION = "Disk98", "1.5.0"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -450,6 +450,67 @@ class NewDiskDialog(QDialog):
         geo = fat.NEW_FD[self.media.currentText()]
         label = self.label.text().strip()
         return images.build_floppy(self.kind.currentData(), geo, format_floppy(geo, label), label)
+
+
+# --------------------------------------------------------------------------
+# 別の形式で保存
+# --------------------------------------------------------------------------
+class SaveAsDialog(QDialog):
+    """保存する形式を選ぶ。このディスクを表せない形式は、理由を添えて選べなくする。"""
+
+    def __init__(self, parent, img, name):
+        super().__init__(parent)
+        self.img = img
+        self.setWindowTitle("別の形式で保存")
+        lay = QVBoxLayout(self)
+        c, h, s, ss = img.geometry
+        info = QLabel(f"{name} ({img.kind}、{human(img.size)}、{c} シリンダ / {h} ヘッド / {s} セクタ / {ss} バイト)\n"
+                      "中身はそのままで、入れ物の形式だけを変えた新しいファイルを作ります。元のファイルは変わりません。")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(["形式", "拡張子", "保存できない理由"])
+        self.list.setRootIsDecorated(False)
+        for kind, (title, exts) in images.save_kinds(img).items():
+            why = images.save_problem(img, kind)
+            ok = [e for e in exts if not images.save_problem(img, kind, e)]
+            it = QTreeWidgetItem(self.list, [title, " ".join(e.upper() for e in ok or exts), why])
+            it.setData(0, Qt.ItemDataRole.UserRole, (kind, ok))
+            it.setToolTip(1, it.text(1))
+            it.setToolTip(2, why)
+            it.setDisabled(bool(why))
+        self.list.setColumnWidth(0, 290)
+        self.list.setColumnWidth(1, 160)
+        lay.addWidget(self.list, 1)
+        self.ext = QComboBox()
+        self.reopen = QCheckBox("保存したあと、新しいファイルを開く")
+        form = QFormLayout()
+        form.addRow("拡張子", self.ext)
+        form.addRow(self.reopen)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok = bb.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok.setText("保存先を選ぶ...")
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("キャンセル")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.list.currentItemChanged.connect(self._changed)
+        self.list.itemDoubleClicked.connect(lambda it, _c: it.isDisabled() or self.accept())
+        self._changed()
+        items = [self.list.topLevelItem(i) for i in range(self.list.topLevelItemCount())]
+        if first := next((it for it in items if not it.isDisabled()), None):
+            self.list.setCurrentItem(first)
+        self.resize(860, 460)
+
+    def _changed(self, *_):
+        it = self.list.currentItem()
+        self.kind, exts = it.data(0, Qt.ItemDataRole.UserRole) if it else (None, [])
+        self.ext.clear()
+        for e in exts:
+            self.ext.addItem("." + e, e)
+        self.ext.setEnabled(len(exts) > 1)
+        self.ok.setEnabled(bool(exts))
 
 
 # --------------------------------------------------------------------------
@@ -2525,20 +2586,27 @@ class MainWindow(QMainWindow):
         if not m:
             return
         img = self.vol.img if self.vol and self.vol.mount is m else m.disks[0]
-        kinds = images.FD_WRITE_KINDS if img.is_floppy else images.HD_WRITE_KINDS
-        filters = {f"{n} (*.{e})": e for e, n in kinds.items()}
-        base = os.path.splitext(m.path)[0]
-        p, flt = QFileDialog.getSaveFileName(self, "別の形式で保存 (元のファイルは変わりません)", base, ";;".join(filters))
+        name = os.path.basename(m.path)
+        if len(m.disks) > 1:
+            name += f" の {m.disks.index(img) + 1} 枚目"
+        dlg = SaveAsDialog(self, img, name)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        ext = dlg.ext.currentData()
+        base = os.path.splitext(m.path)[0] + (f"-{m.disks.index(img) + 1}" if len(m.disks) > 1 else "")
+        if osdep.path_key(f"{base}.{ext}") == osdep.path_key(m.path):
+            base += "-2"
+        p, _ = QFileDialog.getSaveFileName(self, "保存先 (元のファイルは変わりません)", f"{base}.{ext}", f"*.{ext}")
         if not p:
             return
-        ext = filters.get(flt, next(iter(kinds)))
-        if os.path.splitext(p)[1].lower()[1:] not in kinds:
+        if not p.lower().endswith("." + ext):
             p += "." + ext
             if os.path.exists(p) and not self.ask(f"{os.path.basename(p)} は既にあります。置き換えますか?", "置き換える"):
                 return
-        self.convert_to(img, p)
+        if self.convert_to(img, p, dlg.kind) and dlg.reopen.isChecked():
+            self.open_paths([p])
 
-    def convert_to(self, img, p):
+    def convert_to(self, img, p, kind=None):
         if self._is_open(p):
             self.error("そのファイルは今開いています。別の名前にしてください。")
             return False
@@ -2551,7 +2619,7 @@ class MainWindow(QMainWindow):
                 step(pos - last[0])
                 last[0] = pos
             try:
-                images.convert(img, p, cb)
+                images.convert(img, p, cb, kind)
             finally:
                 dlg.close()
                 dlg.deleteLater()

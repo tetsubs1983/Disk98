@@ -494,6 +494,115 @@ class Hard(Base):
             p = q
 
 
+class SaveAs(Base):
+    """読める形式すべてへ書き出し、中身が変わらず、読み直せて、続けて書き込めること。"""
+    FD = [(77, 2, 8, 1024), (80, 2, 15, 512), (80, 2, 18, 512), (80, 2, 8, 512), (80, 2, 9, 512),
+          (77, 2, 9, 1024), (80, 2, 9, 1024), (80, 2, 16, 256), (77, 2, 26, 256), (40, 2, 9, 512), (80, 2, 21, 512)]
+
+    def save_all(self, src):
+        """{(種類, 拡張子)}: 保存できたもの。できないものは、元を変えずに断ること。"""
+        done = set()
+        raw = src.read(0, src.size)
+        for kind, (_, exts) in images.save_kinds(src).items():
+            for ext in exts:
+                q = os.path.join(self.tmp.name, f"{kind}.{ext}")
+                if os.path.exists(q):
+                    os.remove(q)
+                if images.save_problem(src, kind, ext):
+                    with self.assertRaises(DiskError):
+                        images.convert(src, q, kind=kind)
+                    self.assertFalse(os.path.exists(q))
+                    continue
+                with self.subTest(kind=kind, ext=ext, geo=src.geometry):
+                    images.convert(src, q, kind=kind)
+                    img = open_image(q)[0]
+                    self.assertEqual(img.is_floppy, src.is_floppy)
+                    self.assertEqual(img.read(0, src.size), raw)
+                    if ext != "ddb":
+                        self.assertEqual(img.size, src.size)
+                        if kind != "hda":
+                            self.assertEqual(img.geometry, src.geometry)
+                    done.add((kind, ext))
+        self.assertFalse([f for f in os.listdir(self.tmp.name) if f.endswith(".tmp")])
+        return done
+
+    def test_every_extension_is_covered(self):
+        for exts, kinds in ((images.FD_EXTS, images.FD_SAVE), (images.HD_EXTS, images.HD_SAVE)):
+            self.assertEqual(set(exts) - {e for _, es in kinds.values() for e in es}, set())
+
+    def test_floppy(self):
+        done = set()
+        for i, geo in enumerate(self.FD):
+            data = random.Random(i).randbytes(geo[0] * geo[1] * geo[2] * geo[3])
+            done |= self.save_all(open_image(self.put(f"src{i}.d88", images.build_floppy("d88", geo, data, "名前")))[0])
+        self.assertEqual(done, {(k, e) for k, (_, es) in images.FD_SAVE.items() for e in es})
+
+    def test_hard(self):
+        done = set()
+        for geo in ((200, 8, 17, 512), (120, 8, 32, 512), (120, 8, 25, 512), (200, 8, 33, 256), (100, 16, 63, 512)):
+            body, _ = make_fat_hd(*geo, 1, 12, 1024 if geo[3] == 512 else 256, 8 if geo[3] == 512 else 32, 0x01)
+            p = self.put("src.nhd", nhd(body, *geo))
+            self.vol(p).write_file(0, "A.BIN", os.urandom(30000))
+            src = self.vol(p).img
+            got = self.save_all(src)
+            for kind, ext in got:           # 区画を見つけられ、書き込める
+                v = self.vol(os.path.join(self.tmp.name, f"{kind}.{ext}"))
+                self.assertEqual(v.img.geometry, geo, (kind, ext))
+                v.write_file(0, "B.TXT", b"b")
+                self.assertEqual(v.check(), [])
+                self.assertEqual([e.name for e in v.list()], ["A.BIN", "B.TXT"])
+            done |= got
+        self.assertEqual(done, {(k, e) for k, (_, es) in images.HD_SAVE.items() for e in es})
+
+    def test_same_as_reference(self):
+        """別に書いた組み立て方と、ヘッダーまで一致する。"""
+        for geo, makers in (((200, 8, 17, 512), {"hdi": hdi, "nhd": nhd, "hdd": vhd1, "slh": slh}),
+                            ((200, 8, 33, 256), {"thd": thd, "hdd": vhd1})):
+            body = random.Random(1).randbytes(geo[0] * geo[1] * geo[2] * geo[3])
+            src = open_image(self.put("s.nhd", nhd(body, *geo)))[0]
+            for kind, make in makers.items():
+                q = os.path.join(self.tmp.name, "o." + kind)
+                images.convert(src, q)
+                with open(q, "rb") as f:
+                    self.assertEqual(f.read(), make(body, *geo), kind)
+
+    def test_vhd(self):
+        """検査値が正しく、可変サイズは空の部分を持たない。"""
+        geo = (400, 8, 32, 512)
+        body = bytearray(geo[0] * geo[1] * geo[2] * geo[3])
+        body[5 << 20:(5 << 20) + 9] = b"some data"
+        src = open_image(self.put("s.nhd", nhd(bytes(body), *geo)))[0]
+        for kind, size in (("vhd", len(body) + 512), ("vhdd", 512 + 1024 + 512 + 512 + (2 << 20) + 512)):
+            q = os.path.join(self.tmp.name, kind + ".vhd")
+            images.convert(src, q, kind=kind)
+            with open(q, "rb") as f:
+                d = f.read()
+            self.assertEqual(len(d), size)
+            foot = bytearray(d[-512:])
+            want = struct.unpack_from(">I", foot, 64)[0]
+            foot[64:68] = bytes(4)
+            self.assertEqual(~sum(foot) & 0xFFFFFFFF, want)
+
+    def test_uneven_total(self):
+        """シリンダの途中で終わるベタイメージは、0 で埋めて切りのよい大きさにする。"""
+        body = random.Random(2).randbytes(8 * 32 * 512 * 40 + 512 * 5)
+        src = open_image(self.put("s.hda", body))[0]
+        for kind in ("nhd", "vhd", "vhdd"):
+            q = os.path.join(self.tmp.name, "u." + kind[:3])
+            images.convert(src, q, kind=kind)
+            got = open_image(q)[0]
+            self.assertEqual(got.geometry, (41, 8, 32, 512))
+            self.assertEqual(got.read(0, got.size), body.ljust(got.size, b"\0"))
+
+    def test_dim_media_numbers(self):
+        for geo, n in (((77, 2, 8, 1024), 0), ((80, 2, 15, 512), 2), ((80, 2, 9, 1024), 3), ((80, 2, 18, 512), 9)):
+            src = open_image(self.put("s.d88", images.build_floppy("d88", geo, bytes(geo[0] * geo[1] * geo[2] * geo[3]))))[0]
+            q = os.path.join(self.tmp.name, "o.dim")
+            images.convert(src, q)
+            with open(q, "rb") as f:
+                self.assertEqual(f.read(1)[0], n)
+
+
 class Behaviour(Base):
     def fd(self):
         return self.put("a.hdm", format_floppy((77, 2, 8, 1024)))

@@ -9,6 +9,7 @@ import os
 import shutil
 import struct
 import time
+import uuid
 from collections import Counter
 
 
@@ -23,6 +24,9 @@ HD_EXTS = ("hdi", "nhd", "thd", "hdd", "slh", "vhd", "hds", "hdn", "hda")
 ALL_EXTS = tuple(dict.fromkeys(FD_EXTS + HD_EXTS))
 
 RAW_FD_LIMIT = 3 * 1024 * 1024
+# ベタの HD には形の情報が無いので、この (ヘッド, セクタ) を順に試して開く
+RAW_HD_SHAPES = ((8, 32), (8, 25), (8, 17), (16, 63), (255, 63), (15, 63), (16, 255), (8, 128))
+VHD_BLOCK = 2 << 20
 
 # サイズ → (シリンダ, ヘッド, セクタ/トラック, セクタ長)
 RAW_GEOMETRY = {
@@ -473,7 +477,8 @@ def _open_trackmap(path, kind, geometry, header, map_off, stored_all):
 DCP_GEOMETRY = {0x01: (77, 2, 8, 1024), 0x02: (80, 2, 15, 512), 0x03: (80, 2, 18, 512),
                 0x04: (80, 2, 8, 512), 0x05: (80, 2, 9, 512), 0x08: (77, 2, 9, 1024),
                 0x19: (80, 2, 16, 256), 0x21: (77, 2, 26, 256)}
-DIM_GEOMETRY = {0: (77, 2, 8, 1024), 1: (80, 2, 9, 1024), 2: (80, 2, 15, 512), 3: (80, 2, 18, 512)}
+# 2HD / 2HS / 2HC / 2HDE / 2HQ
+DIM_GEOMETRY = {0: (77, 2, 8, 1024), 1: (80, 2, 9, 1024), 2: (80, 2, 15, 512), 3: (80, 2, 9, 1024), 9: (80, 2, 18, 512)}
 
 
 def _open_dcp(path):
@@ -713,12 +718,11 @@ def clear_protect(img: FloppyImage):
 
 
 # --------------------------------------------------------------------------
-# 書き出し (新規作成・形式変換)
+# 新規作成
 # --------------------------------------------------------------------------
 FD_WRITE_KINDS = {"d88": "D88 (多くのエミュレーター)", "fdi": "FDI (Anex86 / Neko Project)",
                   "nfd": "NFD r0 (T98-Next)", "hdm": "HDM (ベタイメージ)", "xdf": "XDF (ベタイメージ)",
                   "img": "IMG (ベタイメージ)"}
-HD_WRITE_KINDS = {"hdi": "HDI (Anex86 / Neko Project)", "nhd": "NHD (T98-Next / Neko Project)"}
 
 
 def _media(geometry):
@@ -787,38 +791,233 @@ def write_new_file(path, data):
         raise
 
 
-def convert(img: Image, dst, progress=None):
-    """img を拡張子で決まる形式の新しいファイルへ書き出す。元のイメージは変更しない。"""
+# ---- 別の形式で保存 ----
+# 種類 → (表示名, 拡張子)。最初の拡張子が既定
+FD_SAVE = {
+    "d88": ("D88 (多くのエミュレーター)", ("d88", "d98", "88d", "98d", "d68")),
+    "fdi": ("FDI (Anex86 / Neko Project)", ("fdi",)),
+    "nfd": ("NFD r0 (T98-Next)", ("nfd",)),
+    "nfd1": ("NFD r1 (T98-Next)", ("nfd",)),
+    "fdd": ("FDD (Virtual98)", ("fdd",)),
+    "dcp": ("DCP / DCU", ("dcp", "dcu")),
+    "dim": ("DIM (DIFC)", ("dim",)),
+    "raw": ("ベタイメージ", ("hdm", "xdf", "img", "ima", "bin", "tfd", "2hd", "flp", "dup",
+                       "hd5", "hd4", "hd9", "h01", "dd6", "dd9", "ddb")),
+    "raw256": ("ベタイメージ (256 バイトの空ヘッダー付き)", ("dip", "fim")),
+}
+HD_SAVE = {
+    "hdi": ("HDI (Anex86 / Neko Project)", ("hdi",)),
+    "nhd": ("NHD (T98-Next / Neko Project)", ("nhd",)),
+    "thd": ("THD (T98)", ("thd",)),
+    "hdd": ("HDD (Virtual98)", ("hdd",)),
+    "slh": ("SLH (SL9821)", ("slh",)),
+    "vhd": ("VHD 固定サイズ (Virtual PC / Neko Project)", ("vhd",)),
+    "vhdd": ("VHD 容量可変 (Virtual PC)", ("vhd",)),
+    "hda": ("ベタイメージ", ("hda", "hds", "hdn", "img", "bin", "ima")),
+}
+# 拡張子でディスクの種類が決まるもの
+EXT_GEOMETRY = {"hd5": ((80, 2, 15, 512),), "hd4": ((80, 2, 18, 512),), "hd9": ((77, 2, 9, 1024),),
+                "h01": ((77, 2, 26, 256),), "dd6": ((80, 2, 8, 512),), "dd9": ((80, 2, 9, 512),),
+                "ddb": ((80, 2, 16, 256),), "dip": ((77, 2, 8, 1024),),
+                "fim": ((77, 2, 8, 1024), (77, 2, 26, 256))}
+RAW_HD_TRACKS = {"hds": ((8, 32),), "hdn": ((8, 25), (8, 32))}      # RaSCSI 用は (ヘッド, セクタ) が決まっている
+
+
+def save_kinds(img: Image):
+    return FD_SAVE if img.is_floppy else HD_SAVE
+
+
+def _hd_shape(img):
+    cyls, heads, spt, ss = img.geometry
+    return -(-img.total // (heads * spt)), heads, spt, ss       # 端数があれば 1 シリンダ増やして 0 で埋める
+
+
+def save_problem(img: Image, kind, ext=None) -> str:
+    """その種類 (と拡張子) で表せない理由。表せるなら空文字列。"""
+    if getattr(img, "error", None):
+        return "読めないディスクです"
+    if ext is None:
+        bad = [save_problem(img, kind, e) for e in save_kinds(img)[kind][1]]
+        return "" if "" in bad else bad[0]
+    if img.is_floppy:
+        geo = cyls, heads, spt, ss = img.geometry
+        other = "この形式には無い種類のディスクです"
+        if kind == "nfd" and spt > 26 or kind in ("nfd", "nfd1") and cyls * 2 > 163:
+            return "トラックやセクタが多すぎます"
+        if kind == "nfd1" and spt > 64 or kind == "fdd" and (spt > 26 or cyls > 80):
+            return "トラックやセクタが多すぎます"
+        if kind == "d88" and cyls > 82:
+            return "トラックが多すぎます"
+        if kind == "dcp" and geo not in DCP_GEOMETRY.values() or kind == "dim" and geo not in DIM_GEOMETRY.values():
+            return other
+        if kind in ("raw", "raw256") and geo not in EXT_GEOMETRY.get(ext, (RAW_GEOMETRY.get(img.size),)):
+            return other
+        return ""
+    cyls, heads, spt, ss = _hd_shape(img)
+    size = cyls * heads * spt * ss
+    if kind == "hdi" and size >= 1 << 32:
+        return "4GB 以上は表せません"
+    if kind == "thd" and (heads, spt, ss) != (8, 33, 256):
+        return "8 ヘッド・33 セクタ・256 バイトのディスク専用です"
+    if kind in ("vhd", "vhdd", "hda") and ss != 512:
+        return "セクタ長 512 バイトのディスク専用です"
+    if kind in ("thd", "hdd", "vhd", "vhdd") and (cyls > 0xFFFF or heads > 255):
+        return "ディスクが大きすぎます"
+    if kind == "hdd" and (ss > 1024 or size // (ss or 1) >= 1 << 32):
+        return "この形式では表せないセクタ長か大きさです"
+    if kind == "hda":
+        if size <= RAW_FD_LIMIT:
+            return "小さすぎて、フロッピーと区別できません"
+        if (heads, spt) not in RAW_HD_TRACKS.get(ext, RAW_HD_SHAPES):
+            return "ヘッド数とセクタ数を記録できないため、読めなくなります"
+    return ""
+
+
+def _kind_of(img, ext):
+    for kind, (_, exts) in save_kinds(img).items():
+        if ext in exts:
+            return kind
+    raise DiskError(f"{'フロッピー' if img.is_floppy else 'ハードディスク'}を .{ext} 形式では書き出せません")
+
+
+def _build_nfd1(geometry, data, label):
+    cyls, heads, spt, ss = geometry
+    n, pda = (ss >> 7).bit_length() - 1, _media(geometry)[1]
+    start, ptrs, ids = 0x120 + 164 * 4 + 16, [0] * 164, bytearray()
+    for c in range(cyls):
+        for h in range(heads):
+            ptrs[c * 2 + h] = start + len(ids)
+            ids += struct.pack("<HH12x", spt, 0)
+            for r in range(spt):
+                ids += struct.pack("<12B4x", c, h, r + 1, n, 1, 0, 0, 0, 0, 0, 0, pda)
+    return (b"T98FDDIMAGE.R1\0\0" + label[:255].ljust(256, b"\0") + struct.pack("<IBB10x", start + len(ids), 0, heads)
+            + struct.pack("<164I", *ptrs) + bytes(16) + ids + data)
+
+
+def _build_vfdd(geometry, data, label):
+    cyls, heads, spt, ss = geometry
+    n, hd = (ss >> 7).bit_length() - 1, int(_media(geometry)[0] == 0x20)
+    ids, base = bytearray(b"\xFF" * (160 * 26 * 12)), 220 + 160 * 26 * 12 + 32
+    for c in range(cyls):
+        for h in range(heads):
+            for r in range(spt):
+                pos = base + ((c * heads + h) * spt + r) * ss
+                struct.pack_into("<8Bi", ids, ((c * 2 + h) * 26 + r) * 12, c, h, r + 1, n, 0, 0, 1, hd, pos)
+    return b"VFD1.00\0" + label[:127].ljust(212, b"\0") + ids + bytes(32) + data
+
+
+def _build_trackmap(geometry, data, kind):
+    table, size = (DCP_GEOMETRY, 162) if kind == "dcp" else (DIM_GEOMETRY, 256)
+    head = bytearray(size)
+    head[0] = {g: k for k, g in table.items()}[geometry]     # 9 セクタの DIM は、番号が普通の 2HDE にする
+    tracks = geometry[0] * geometry[1]
+    head[1:1 + tracks] = b"\x01" * tracks
+    if kind == "dcp":
+        head[161] = 1                       # 全トラックあり
+    else:
+        head[0xAB:0xB8] = b"DIFC HEADER  "
+    return bytes(head) + data
+
+
+def _save_floppy(img, kind):
+    data, geo = img.read(0, img.size), img.geometry
+    label = img.label.encode("cp932", "ignore")
+    if kind == "nfd1":
+        return _build_nfd1(geo, data, label)
+    if kind == "fdd":
+        return _build_vfdd(geo, data, label)
+    if kind in ("dcp", "dim"):
+        return _build_trackmap(geo, data, kind)
+    if kind == "raw256":
+        return bytes(256) + data
+    return build_floppy(kind, geo, data, img.label)
+
+
+def _checksum(block, pos):
+    struct.pack_into(">I", block, pos, ~sum(block) & 0xFFFFFFFF)
+
+
+def _vhd_footer(shape, dynamic):
+    cyls, heads, spt, ss = shape
+    size = cyls * heads * spt * ss
+    f = bytearray(512)
+    struct.pack_into(">8sIIQI4sI4sQQHBBI", f, 0, b"conectix", 2, 0x10000, 512 if dynamic else (1 << 64) - 1,
+                     max(0, int(time.time()) - 946684800), b"d98 ", 0x10000, b"Wi2k", size, size,
+                     cyls, heads, spt, 3 if dynamic else 2)
+    f[68:84] = uuid.uuid4().bytes
+    _checksum(f, 64)
+    return bytes(f)
+
+
+def _hd_header(kind, shape):
+    cyls, heads, spt, ss = shape
+    size = cyls * heads * spt * ss
+    if kind == "hdi":
+        return struct.pack("<8I", 0, 0, 4096, size, ss, spt, heads, cyls).ljust(4096, b"\0")
+    if kind == "nhd":
+        return (b"T98HDDIMAGE.R0\0\0" + bytes(256) + struct.pack("<IIHHH", 512, cyls, heads, spt, ss)).ljust(512, b"\0")
+    if kind == "thd":
+        return struct.pack("<H", cyls).ljust(256, b"\0")
+    if kind == "hdd":
+        return (b"VHD1.00\0" + bytes(132) + struct.pack("<HHBBHI", min(size >> 20, 0xFFFF), ss, spt, heads, cyls,
+                                                        size // ss)).ljust(220, b"\0")
+    if kind == "slh":
+        return (b"HDIM" + struct.pack("<Q4I", size, ss, cyls, heads, spt)).ljust(512, b"\0")
+    return b""
+
+
+def _write_dynamic_vhd(f, shape, chunks):
+    """0 だけのブロックは書かずに済ませる。chunks は VHD_BLOCK ごとの中身。"""
+    footer = _vhd_footer(shape, True)
+    n = -(-shape[0] * shape[1] * shape[2] * shape[3] // VHD_BLOCK)
+    head = bytearray(1024)
+    struct.pack_into(">8sQQIII", head, 0, b"cxsparse", (1 << 64) - 1, 1536, 0x10000, n, VHD_BLOCK)
+    _checksum(head, 36)
+    bat = [0xFFFFFFFF] * n
+    table = -(-n * 4 // 512) * 512
+    f.write(footer + head + b"\xFF" * table)
+    for i, b in enumerate(chunks):
+        if b.count(0) != len(b):
+            bat[i] = f.tell() // 512
+            f.write(b"\xFF" * 512 + b.ljust(VHD_BLOCK, b"\0"))
+    f.write(footer)
+    f.seek(1536)
+    f.write(struct.pack(f">{n}I", *bat))
+
+
+def convert(img: Image, dst, progress=None, kind=None):
+    """img を新しいファイルへ書き出す。kind を省くと拡張子で決める。元のイメージは変更しない。"""
     ext = os.path.splitext(dst)[1].lower().lstrip(".")
+    kind = kind or _kind_of(img, ext)
+    if ext not in save_kinds(img)[kind][1]:
+        raise DiskError(f"この形式の拡張子は .{' .'.join(save_kinds(img)[kind][1])} です")
     if os.path.exists(dst) and os.path.samefile(dst, img.path):
         raise DiskError("変換元と同じファイルには書き出せません")
+    if why := save_problem(img, kind, ext):
+        raise DiskError(f"このディスクは .{ext} 形式では保存できません。\n{why}。")
     if img.is_floppy:
-        if ext not in FD_WRITE_KINDS:
-            raise DiskError(f"フロッピーを .{ext} 形式では書き出せません")
-        write_new_file(dst, build_floppy(ext, img.geometry, img.read(0, img.size), img.label))
+        write_new_file(dst, _save_floppy(img, kind))
         return
-    if ext not in HD_WRITE_KINDS:
-        raise DiskError(f"ハードディスクを .{ext} 形式では書き出せません")
-    cyls, heads, spt, ss = img.geometry
-    cyls = -(-img.total // (heads * spt))       # 端数があれば 1 シリンダ増やして 0 で埋める
-    size = cyls * heads * spt * ss
-    if ext == "hdi":
-        if size >= 1 << 32:
-            raise DiskError("4GB 以上のディスクは HDI にできません")
-        head = struct.pack("<8I", 0, 0, 4096, size, ss, spt, heads, cyls).ljust(4096, b"\0")
-    else:
-        head = (b"T98HDDIMAGE.R0\0\0" + bytes(256) + struct.pack("<IIHHH", 512, cyls, heads, spt, ss)).ljust(512, b"\0")
+    shape = _hd_shape(img)
+    size = shape[0] * shape[1] * shape[2] * shape[3]
+
+    def chunks():
+        for pos in range(0, size, VHD_BLOCK):
+            n = min(VHD_BLOCK, size - pos)
+            yield img.read(pos, max(0, min(n, img.size - pos))).ljust(n, b"\0")
+            if progress:
+                progress(pos + n, size)
     tmp = f"{dst}.{os.getpid()}.tmp"
     try:
         with open(tmp, "wb") as f:
-            f.write(head)
-            pos = 0
-            while pos < size:
-                n = min(4 << 20, size - pos)
-                f.write(img.read(pos, max(0, min(n, img.size - pos))).ljust(n, b"\0"))
-                pos += n
-                if progress:
-                    progress(pos, size)
+            if kind == "vhdd":
+                _write_dynamic_vhd(f, shape, chunks())
+            else:
+                f.write(_hd_header(kind, shape))
+                for b in chunks():
+                    f.write(b)
+                if kind == "vhd":
+                    f.write(_vhd_footer(shape, False))
         _retry(os.replace, tmp, dst)
     except BaseException:
         if os.path.exists(tmp):
