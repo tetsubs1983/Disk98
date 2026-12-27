@@ -4,7 +4,7 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 ![画面](screenshot.png)
 
-> **注意 (1.4.0 時点)**: 動作確認は、仕様に沿って自作したテスト用イメージが中心です。実物の PC-98 ディスクイメージでの確認は
+> **注意 (1.4.1 時点)**: 動作確認は、仕様に沿って自作したテスト用イメージが中心です。実物の PC-98 ディスクイメージでの確認は
 > まだ十分ではないので、大切なイメージは必ずコピーしてから使ってください。
 
 ## ダウンロード
@@ -80,7 +80,8 @@ N88-BASIC やゲーム独自形式のように、データはあるが FAT で�
 - 1 回の操作は、全部成功したときだけイメージへ書き込む
 - 開いてから最初に書き込む前に、FAT を検査し `元の名前.日時.bak` を作る (「ツール」で切れる)
 - 他のソフトがイメージを書き換えていたら上書きせず読み直す
-- **エミュレーターで使用中のディスクには書き込まないこと** (エミュレーター側が古い内容を持っていると壊れる)
+- イメージのファイルをつかんだままにしないので、編集した直後に Disk98 を開いたままエミュレーターで読める
+- **エミュレーターで使用中のディスクには書き込まないこと** (エミュレーター側が古い内容を持っていると壊れる)。編集する前に取り出すか終了し、編集したあとで入れ直す
 
 ## Mac 版 (試験版)
 
@@ -96,7 +97,7 @@ N88-BASIC やゲーム独自形式のように、データはあるが FAT で�
 機能は Windows 版と同じです。日本語フォント (Noto Sans CJK など) が必要です。
 
 ```bash
-sudo apt install ./disk98_1.4.0_amd64.deb
+sudo apt install ./disk98_1.4.1_amd64.deb
 ```
 
 `.tar.gz` は、展開した中の `Disk98/Disk98` を実行します。
@@ -114,10 +115,10 @@ python disk98.py
 
 - `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`d98core/archive.py` 書庫、`d98core/search.py` 検索、`disk98.py` 画面、`osdep.py` OS ごとの違い
 - `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作、`python test_archive.py` 書庫、`python test_search.py` 検索
-- `.\build.ps1 -Version 1.4.0` でインストーラーを 1 つ上のフォルダーに作る
+- `.\build.ps1 -Version 1.4.1` でインストーラーを 1 つ上のフォルダーに作る
   (`pip install pyinstaller pillow` と [Inno Setup 6](https://jrsoftware.org/isinfo.php) が必要)
-- `./build_mac.sh 1.4.0` で Mac 用の `.dmg`、`./build_linux.sh 1.4.0` で Linux 用の `.deb` と `.tar.gz` を `dist` に作る (`pip install pyinstaller` が必要。Mac は `pillow` も)
-- `v1.4.0` のようなタグを付けるか、GitHub の画面で同じ名前のリリースを作ると、GitHub Actions が全部の OS でテストとビルドをして、`RELEASE_NOTES.md` の内容で公開する
+- `./build_mac.sh 1.4.1` で Mac 用の `.dmg`、`./build_linux.sh 1.4.1` で Linux 用の `.deb` と `.tar.gz` を `dist` に作る (`pip install pyinstaller` が必要。Mac は `pillow` も)
+- `v1.4.1` のようなタグを付けるか、GitHub の画面で同じ名前のリリースを作ると、GitHub Actions が全部の OS でテストとビルドをして、`RELEASE_NOTES.md` の内容で公開する
 
 イメージ形式の仕様は [NP2kai](https://github.com/AZO234/NP2kai) のソースを参考に調べました (コードは含みません)。
 

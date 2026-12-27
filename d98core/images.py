@@ -505,6 +505,7 @@ def _open_raw_fd(path):
 
 # --------------------------------------------------------------------------
 # ハードディスク (ファイルを直接読み書き)
+# エミュレーターには、他のソフトが開いているイメージを開けないものがある。つかんだままにせず、読み書きのたびに開いて閉じる。
 # --------------------------------------------------------------------------
 class HardImage(Image):
     def __init__(self, path, kind, header, cyls, heads, spt, ss, total=None):
@@ -515,10 +516,6 @@ class HardImage(Image):
         self.cyls, self.heads, self.spt, self.sector_size = cyls, heads, spt, ss
         self.total = total or cyls * heads * spt
         self.sig = _signature(path)
-        self.fp = open(path, "rb", buffering=0)
-
-    def close(self):
-        self.fp.close()
 
     def changed_on_disk(self):
         try:
@@ -528,13 +525,20 @@ class HardImage(Image):
 
     def _pread(self, off, n):
         """ファイル末尾を超えた分は 0 とみなす (THD などは途中までしか実体が無いことがある)。"""
-        self.fp.seek(off)
         out = bytearray()
-        while len(out) < n:
-            b = self.fp.read(n - len(out))
-            if not b:
-                break
-            out += b
+        try:
+            with open(self.path, "rb", buffering=0) as f:
+                f.seek(off)
+                while len(out) < n:
+                    b = f.read(n - len(out))
+                    if not b:
+                        break
+                    out += b
+        except PermissionError as e:
+            raise DiskError("イメージを読めません。エミュレーターなど他のソフトで使用中のようです。\n"
+                            "そちらを終了してから、もう一度操作してください。") from e
+        except OSError as e:
+            raise DiskError(f"イメージを読めません。\n\n{e}") from e
         return bytes(out) + bytes(n - len(out))
 
     def _load(self, lba, count):

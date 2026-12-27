@@ -17,6 +17,20 @@ from d98core.images import DiskError, open_image
 T = datetime(1995, 6, 7, 12, 34, 56)
 
 
+def open_alone(path):
+    """Neko Project のように、他のソフトが開いていないときだけ開く。閉じる関数を返す (Windows 専用)。"""
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                              ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k.CreateFileW(path, 0xC0000000, 0, None, 3, 0x80, None)      # 読み書き、共有なし、既存のみ
+    if h == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return lambda: k.CloseHandle(h)
+
+
 def vol_of(path, n=0, part=0):
     img = open_image(path)[n]
     return Volume(img, find_partitions(img)[part])
@@ -431,6 +445,41 @@ class Hard(Base):
         self.assertEqual(len(a), len(b))
         self.assertEqual(a[:512 + off], b[:512 + off])
         self.assertLess(sum(x != y for x, y in zip(a, b)), 60)
+
+    def hd_and_fd(self):
+        geo = (600, 8, 17, 512)
+        return self.put("a.nhd", nhd(make_fat_hd(*geo, 1, 16, 1024, 2, 0x11)[0], *geo)), self.put("a.hdm", format_floppy((77, 2, 8, 1024), "FD"))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "開いているファイルを調べられる環境だけ")
+    def test_not_held_open(self):
+        """開いていても編集した直後でも、イメージのファイルをつかんだままにしない。"""
+        for p in self.hd_and_fd():
+            v = self.vol(p)
+            v.write_file(0, "A.TXT", b"1")
+            self.assertEqual(v.read_file(v.list()[0]), b"1")
+            held = []
+            for n in os.listdir("/proc/self/fd"):
+                try:
+                    held.append(os.readlink("/proc/self/fd/" + n))
+                except OSError:
+                    pass
+            self.assertNotIn(os.path.realpath(p), held)
+
+    @unittest.skipUnless(os.name == "nt", "Windows の共有違反の試験")
+    def test_emulator_can_open_after_edit(self):
+        """編集した直後に、他のソフトが独占して開ける。その間は読み書きを断り、閉じたら続けられる。"""
+        for p in self.hd_and_fd():
+            v = self.vol(p)
+            v.write_file(0, "A.TXT", b"1")
+            close = open_alone(p)
+            try:
+                with self.assertRaises((DiskError, PermissionError)):
+                    v.write_file(0, "B.TXT", b"2")
+            finally:
+                close()
+            v = self.vol(p)
+            v.write_file(0, "C.TXT", b"3")
+            self.assertEqual([e.name for e in v.list()], ["A.TXT", "C.TXT"])
 
     def test_convert(self):
         geo = (200, 8, 17, 512)

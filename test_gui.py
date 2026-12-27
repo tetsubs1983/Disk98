@@ -293,6 +293,22 @@ assert w.path == ("NEWDIR",) and w.vol is not fdvol
 w.go_up()
 assert "BYEMU.TXT" in names(w)
 
+# 他のソフトが使用中で読み直せないときは、閉じずに待つ
+def busy_load():
+    raise PermissionError(13, "使用中")
+
+
+m = w.vol.mount
+disk98.Mount(fd).vols[0][1].write_file(0, "LATER.TXT", b"!")
+m.load = busy_load
+n = len(log)
+w.detect_changes()
+assert m in w.mounts and "LATER.TXT" not in names(w) and len(log) == n, log[n:]
+assert not w.prepare_write(w.vol) and "使用中" in str(log[-1]), log[n:]
+del m.load
+w.detect_changes()
+assert "LATER.TXT" in names(w)
+
 # 形式変換して開く・閉じる
 conv = os.path.join(tmp, "conv.fdi")
 assert w.convert_to(w.vol.img, conv)

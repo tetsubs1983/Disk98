@@ -25,7 +25,7 @@ from d98core import archive, fat, images, repair, search
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.4.0"
+APP, VERSION = "Disk98", "1.4.1"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -1384,17 +1384,20 @@ class MainWindow(QMainWindow):
         self.update_state()
 
     def _remount(self, m):
-        """ファイルから読み直し、見ていた場所を保つ。"""
+        """ファイルから読み直し、見ていた場所を保つ。読み直せたら True。"""
         idx = [v for _, v in m.vols]
         cur = idx.index(self.vol) if self.vol in idx else -1
         path = self.path
         m.close()
         try:
             m.load()
+        except PermissionError:         # エミュレーターが使用中。閉じずに、終わってから読み直す
+            self.flash(f"{os.path.basename(m.path)} は他のソフトで使用中のため、まだ読み直していません")
+            return False
         except (DiskError, OSError) as e:
             self._unmount(m)
             self.error(f"{os.path.basename(m.path)} を読み直せなかったため閉じました。\n\n{e}")
-            return
+            return False
         new = [v for _, v in m.vols]
         self.hist = [(new[idx.index(v)], p) if v in idx and idx.index(v) < len(new) else (v, p) for v, p in self.hist]
         self.hist = [h for h in self.hist if h[0] not in idx]
@@ -1406,6 +1409,7 @@ class MainWindow(QMainWindow):
             self.path = path if self.vol else ()
         self._rebuild_tree()
         self.refresh()
+        return True
 
     def reload_current(self):
         m = self._current_mount()
@@ -1420,8 +1424,7 @@ class MainWindow(QMainWindow):
             if m.changed:
                 name = os.path.basename(m.path)
                 m.prepared = False
-                self._remount(m)
-                if m in self.mounts:
+                if self._remount(m):
                     self.flash(f"{name} が他のソフトで更新されたため読み直しました")
 
     # ---- ツリー ----
@@ -1660,8 +1663,10 @@ class MainWindow(QMainWindow):
         m = v.mount
         if m.changed:
             m.prepared = False
-            self._remount(m)
-            self.error("他のソフトがこのイメージを更新していたため、読み直しました。\n内容を確認してから、もう一度操作してください。")
+            if self._remount(m):
+                self.error("他のソフトがこのイメージを更新していたため、読み直しました。\n内容を確認してから、もう一度操作してください。")
+            elif m in self.mounts:
+                self.error("他のソフトがこのイメージを使用中です。\nそちらを終了してから、もう一度操作してください。")
             return False
         if not getattr(v, "checked", False):
             bad = v.serious_problems()
