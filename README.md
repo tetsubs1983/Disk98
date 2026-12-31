@@ -4,7 +4,7 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 ![画面](screenshot.png)
 
-> **注意 (1.5.0 時点)**: 動作確認は、仕様に沿って自作したテスト用イメージが中心です。実物の PC-98 ディスクイメージでの確認は
+> **注意 (1.6.0 時点)**: 動作確認は、仕様に沿って自作したテスト用イメージが中心です。実物の PC-98 ディスクイメージでの確認は
 > まだ十分ではないので、大切なイメージは必ずコピーしてから使ってください。
 
 ## ダウンロード
@@ -50,13 +50,17 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 ## ファイル検索
 
-`Ctrl+F` で、フォルダーの中までまとめて探せます。範囲は、今のフォルダー以下・ディスク全体・開いているすべてのディスクから選べます。
+アドレスバーに探す言葉を入れて Enter を押すと、フォルダーの中までまとめて探し、結果を右側に表示します。`Ctrl+F` でアドレスバーへ移れます。
+範囲は、今のフォルダー以下・ディスク全体・開いているすべてのディスクから選べます。
 
 - `*.LZH` 拡張子で探す、`GAME?.*` 名前で探す (`?` は 1 文字)、`*.*` すべて
 - `README` のように `*` も `?` も無ければ、名前の一部として探す
 - `*.LZH *.ZIP` のように空白か `;` で区切ると、どれかに合うものを探す。大文字と小文字は区別しない
 
-結果をダブルクリックするとその場所へ移動し、選んだものをまとめてパソコンへ取り出すこともできます。
+- `\GAMES` のように `\` で始めると、検索ではなくそのフォルダーを開く
+
+結果のファイルをダブルクリックするとその場所へ移動し、「戻る」で結果に戻れます。選んだものをまとめてパソコンへ取り出すこともできます。
+`Esc` か「検索を閉じる」で、元のフォルダーの表示に戻ります。
 
 ## 書庫の解凍
 
@@ -110,7 +114,7 @@ N88-BASIC やゲーム独自形式のように、データはあるが FAT で�
 機能は Windows 版と同じです。日本語フォント (Noto Sans CJK など) が必要です。
 
 ```bash
-sudo apt install ./disk98_1.5.0_amd64.deb
+sudo apt install ./disk98_1.6.0_amd64.deb
 ```
 
 `.tar.gz` は、展開した中の `Disk98/Disk98` を実行します。
@@ -128,10 +132,10 @@ python disk98.py
 
 - `d98core/images.py` イメージ形式、`d98core/fat.py` 区画と FAT、`d98core/repair.py` 修復、`d98core/archive.py` 書庫、`d98core/search.py` 検索、`disk98.py` 画面、`osdep.py` OS ごとの違い
 - `python run_tests.py` コアのテスト、`python test_gui.py` 画面の通しテスト、`python test_mac.py` Mac 向けの動作、`python test_archive.py` 書庫、`python test_search.py` 検索
-- `.\build.ps1 -Version 1.5.0` でインストーラーを 1 つ上のフォルダーに作る
+- `.\build.ps1 -Version 1.6.0` でインストーラーを 1 つ上のフォルダーに作る
   (`pip install pyinstaller pillow` と [Inno Setup 6](https://jrsoftware.org/isinfo.php) が必要)
-- `./build_mac.sh 1.5.0` で Mac 用の `.dmg`、`./build_linux.sh 1.5.0` で Linux 用の `.deb` と `.tar.gz` を `dist` に作る (`pip install pyinstaller` が必要。Mac は `pillow` も)
-- `v1.5.0` のようなタグを付けるか、GitHub の画面で同じ名前のリリースを作ると、GitHub Actions が全部の OS でテストとビルドをして、`RELEASE_NOTES.md` の内容で公開する
+- `./build_mac.sh 1.6.0` で Mac 用の `.dmg`、`./build_linux.sh 1.6.0` で Linux 用の `.deb` と `.tar.gz` を `dist` に作る (`pip install pyinstaller` が必要。Mac は `pillow` も)
+- `v1.6.0` のようなタグを付けるか、GitHub の画面で同じ名前のリリースを作ると、GitHub Actions が全部の OS でテストとビルドをして、`RELEASE_NOTES.md` の内容で公開する
 
 イメージ形式の仕様は [NP2kai](https://github.com/AZO234/NP2kai) のソースを参考に調べました (コードは含みません)。
 
