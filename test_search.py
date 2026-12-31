@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 from PyQt6.QtCore import QSettings, Qt
@@ -109,9 +110,11 @@ class Screen(unittest.TestCase):
         """検索のあとで変わったディスクでは、古い場所を使わず探し直す。"""
         self.w.navigate(self.vb, ())
         self.find("*.lzh")
+        time.sleep(0.05)        # Windows の更新日時は 16 ミリ秒ほどの刻みなので、別の時刻になるまで待つ
         self.vb.delete(self.vb.find(0, "ROOT.LZH"))
         self.w.refresh()
         self.assertEqual(self.f.list.topLevelItemCount(), 1)    # 更新で結果も新しくなる
+        time.sleep(0.05)
         self.vb.delete(self.vb.find(self.vb.find(self.vb.find(0, "GAMES").cluster, "SUB").cluster, "DEEP.LZH"))
         self.f.go(self.f.list.topLevelItem(0))                  # まだ気付いていない変更でも移動しない
         self.assertEqual((self.f.list.topLevelItemCount(), self.w.query), (0, "*.lzh"))
