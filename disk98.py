@@ -751,17 +751,15 @@ class AddressBar(QLineEdit):
     """場所と検索する言葉の入力欄。クリックすると全体を選び、Esc で元の表示へ戻す。"""
     cancelled = pyqtSignal()
 
-    def mousePressEvent(self, ev):
-        self.entering = not self.hasFocus()
-        super().mousePressEvent(ev)
+    entering = False                 # クリックで入力欄に入ってきたところか
 
-    def focusInEvent(self, ev):
+    def focusInEvent(self, ev):      # mousePressEvent より先に届く
         self.entering = ev.reason() == Qt.FocusReason.MouseFocusReason
         super().focusInEvent(ev)
 
     def mouseReleaseEvent(self, ev):
         super().mouseReleaseEvent(ev)
-        if getattr(self, "entering", False) and not self.hasSelectedText():
+        if self.entering and not self.hasSelectedText():
             self.selectAll()
         self.entering = False
 

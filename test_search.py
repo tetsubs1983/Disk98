@@ -179,6 +179,8 @@ class Screen(unittest.TestCase):
         self.enter("sub")
         w._tree_clicked(w.tree.currentItem(), 0)
         self.assertEqual((w.query, w.path), (None, ("GAMES",)))
+        w.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(w))
         w.view.setFocus()
         QTest.mouseClick(w.addr, Qt.MouseButton.LeftButton)     # クリックだけで、打ち替えられる
         self.assertEqual(w.addr.selectedText(), "\\GAMES")
