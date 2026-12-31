@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 from PyQt6.QtCore import QSettings, Qt
@@ -55,18 +56,21 @@ class Screen(unittest.TestCase):
             v.write_file(d, "DEEP.TXT", b"3")
         w.refresh()
         self.va, self.vb = (m.vols[0][1] for m in w.mounts)
-        w.find_files()
-        self.f = w.finder
+        self.f = w.found
 
     def finish(self):
         self.w.close()
         self.w.mounts.clear()
         app.processEvents()
 
+    def enter(self, text):
+        self.w.find_files()
+        self.w.addr.setText(text)
+        QTest.keyClick(self.w.addr, Qt.Key.Key_Return)
+
     def find(self, text, scope=1):
         self.f.scope.setCurrentIndex(scope)
-        self.f.word.setText(text)
-        self.f.run()
+        self.enter(text)
         t = self.f.list
         return [(it.text(4), it.text(1), it.text(0)) for it in map(t.topLevelItem, range(t.topLevelItemCount()))]
 
@@ -78,21 +82,23 @@ class Screen(unittest.TestCase):
         self.assertEqual(self.find("*.lzh", 0), [("a.d88", "\\GAMES\\SUB", "DEEP.LZH")])
         self.assertEqual(len(self.find("*.lzh", 2)), 4)
         self.assertEqual(len(self.find("*.*", 1)), 5)
-        self.assertEqual(self.find(""), [])
+        self.enter("")                      # 空なら検索をやめる
+        self.assertEqual((w.query, w.path, w.stack.currentWidget()), (None, ("GAMES",), w.view))
         self.find("deep.txt", 2)
         if SHOT:
             self.find("*.lzh sub", 2)
             app.processEvents()
-            self.f.grab().save(os.path.join(SHOT, "search.png"))
+            self.w.grab().save(os.path.join(SHOT, "search.png"))
             self.find("deep.txt", 2)
         it = next(x for x in map(self.f.list.topLevelItem, range(2)) if x.text(4) == "b.d88")
         self.f.go(it)
         self.assertEqual((w.vol, w.path, [e.name for e in w.selected()]), (self.vb, ("GAMES", "SUB"), ["DEEP.TXT"]))
 
     def test_keys_and_sort(self):
-        self.f.word.setText("*.lzh")
-        QTest.keyClick(self.f.word, Qt.Key.Key_Return)
+        self.enter("*.lzh")
         self.assertEqual((self.f.list.topLevelItemCount(), len(self.f.list.selectedItems())), (2, 1))
+        self.assertIs(self.w.stack.currentWidget(), self.f)
+        self.assertEqual(self.w.preview.bytes, self.f.selected()[0][0].read_file(self.f.selected()[0][2]))
         self.f.list.sortByColumn(2, Qt.SortOrder.AscendingOrder)        # 9 と 10 を数として並べる
         self.assertEqual([self.f.list.topLevelItem(i).text(2) for i in range(2)], ["9", "10"])
         self.f.list.clearSelection()
@@ -104,16 +110,83 @@ class Screen(unittest.TestCase):
         """検索のあとで変わったディスクでは、古い場所を使わず探し直す。"""
         self.w.navigate(self.vb, ())
         self.find("*.lzh")
+        time.sleep(0.05)        # Windows の更新日時は 16 ミリ秒ほどの刻みなので、別の時刻になるまで待つ
         self.vb.delete(self.vb.find(0, "ROOT.LZH"))
         self.w.refresh()
-        self.f.go(self.f.list.topLevelItem(0))
-        self.assertEqual(self.f.list.topLevelItemCount(), 1)
-        self.assertIn("変わった", self.f.info.text())
+        self.assertEqual(self.f.list.topLevelItemCount(), 1)    # 更新で結果も新しくなる
+        time.sleep(0.05)
+        self.vb.delete(self.vb.find(self.vb.find(self.vb.find(0, "GAMES").cluster, "SUB").cluster, "DEEP.LZH"))
+        self.f.go(self.f.list.topLevelItem(0))                  # まだ気付いていない変更でも移動しない
+        self.assertEqual((self.f.list.topLevelItemCount(), self.w.query), (0, "*.lzh"))
+        self.assertIn("変わった", self.w.statusBar().currentMessage())
+        self.w.navigate(self.va, ())
+        self.assertEqual(len(self.find("*.lzh", 2)), 2)
+        self.w._unmount(self.vb.mount)
+        self.assertEqual(len(self.find("*.lzh", 2)), 2)
         self.w.close_current()
-        self.f.go(self.f.list.topLevelItem(0))
-        self.assertEqual(self.w.vol, self.va)
-        self.w.close_current()
-        self.assertEqual(self.find("*.lzh", 2), [])
+        self.assertEqual((self.w.query, self.w.stack.currentIndex(), self.w.addr.isEnabled()), (None, 0, False))
+        self.assertEqual(self.log, [])
+
+    def test_unmount_other(self):
+        """表示中の結果から、閉じたディスクの分だけが消える。"""
+        self.w.navigate(self.va, ())
+        self.assertEqual(len(self.find("*.lzh", 2)), 4)
+        self.w._unmount(self.vb.mount)
+        self.assertEqual({it[0] for it in self.f.selected()} | {self.f.list.topLevelItem(i).hit[0] for i in range(
+            self.f.list.topLevelItemCount())}, {self.va})
+        self.assertEqual(self.w.query, "*.lzh")
+
+    def test_address_bar(self):
+        w = self.w
+        w.navigate(self.va, ())
+        for text in ("\\GAMES\\SUB", "/games/sub", "\u00a5GAMES\u00a5SUB"):
+            w.navigate(self.va, ())
+            self.enter(text)
+            self.assertEqual((w.path, w.query, w.addr.text()), (("GAMES", "SUB"), None, "\\GAMES\\SUB"))
+        self.assertEqual(self.log, [])
+        self.enter("\\NONE")
+        self.assertIn("見つかりません", self.log.pop())
+        # 戻る・進むで、検索結果と選んでいた行に戻れる
+        self.enter("deep")
+        self.assertEqual((w.addr.text(), w.a_delete.isEnabled(), w.a_mkdir.isEnabled(), w.a_paste.isEnabled()),
+                         ("deep", False, False, False))
+        self.f.list.setCurrentItem(self.f.list.topLevelItem(1))
+        name = self.f.selected()[0][2].name
+        QTest.keyClick(self.f.list, Qt.Key.Key_Return)
+        self.assertEqual((w.query, [e.name for e in w.selected()]), (None, [name]))
+        w.go_hist(-1)
+        self.assertEqual((w.query, w.addr.text(), self.f.selected()[0][2].name), ("deep", "deep", name))
+        w.go_hist(-1)
+        self.assertEqual((w.query, w.path), (None, ("GAMES", "SUB")))
+        w.go_hist(1)
+        # フォルダーは中を開く
+        w.navigate(self.va, ())
+        self.enter("games")
+        QTest.keyClick(self.f.list, Qt.Key.Key_Return)
+        self.assertEqual(w.path, ("GAMES",))
+        # 一覧の表示をはさんでも、Esc でも戻れる
+        self.enter("nothing")
+        self.assertEqual(self.f.list.topLevelItemCount(), 0)
+        w.show_library(True)
+        w.toggle_library()
+        self.assertIs(w.stack.currentWidget(), self.f)
+        w.addr.setText("typing")
+        QTest.keyClick(w.addr, Qt.Key.Key_Escape)
+        self.assertEqual((w.addr.text(), w.query), ("nothing", "nothing"))
+        QTest.keyClick(w.addr, Qt.Key.Key_Escape)
+        self.assertEqual((w.query, w.path), (None, ("GAMES",)))
+        self.enter("sub")
+        QTest.keyClick(self.f.list, Qt.Key.Key_Escape)
+        self.assertEqual((w.query, w.path), (None, ("GAMES",)))
+        # ツリーで選択中のフォルダーをクリックしても検索を抜ける
+        self.enter("sub")
+        w._tree_clicked(w.tree.currentItem(), 0)
+        self.assertEqual((w.query, w.path), (None, ("GAMES",)))
+        w.activateWindow()
+        self.assertTrue(QTest.qWaitForWindowActive(w))
+        w.view.setFocus()
+        QTest.mouseClick(w.addr, Qt.MouseButton.LeftButton)     # クリックだけで、打ち替えられる
+        self.assertEqual(w.addr.selectedText(), "\\GAMES")
         self.assertEqual(self.log, [])
 
     def test_export(self):

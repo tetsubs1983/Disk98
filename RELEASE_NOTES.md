@@ -4,16 +4,21 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 | パソコン | ファイル |
 |---|---|
-| Windows 10 / 11 (64bit) | `Disk98_Setup_1.5.0.exe` |
-| Mac (Apple Silicon、M1 以降) | `Disk98_1.5.0_mac_arm64.dmg` |
-| Mac (Intel) | `Disk98_1.5.0_mac_x86_64.dmg` |
-| Ubuntu 22.04 以降、Debian 12 以降 (64bit) | `disk98_1.5.0_amd64.deb` |
-| その他の Linux (64bit、glibc 2.35 以降) | `Disk98_1.5.0_linux_x86_64.tar.gz` |
+| Windows 10 / 11 (64bit) | `Disk98_Setup_1.6.0.exe` |
+| Mac (Apple Silicon、M1 以降) | `Disk98_1.6.0_mac_arm64.dmg` |
+| Mac (Intel) | `Disk98_1.6.0_mac_x86_64.dmg` |
+| Ubuntu 22.04 以降、Debian 12 以降 (64bit) | `disk98_1.6.0_amd64.deb` |
+| その他の Linux (64bit、glibc 2.35 以降) | `Disk98_1.6.0_linux_x86_64.tar.gz` |
 
 署名していないため、初回に警告が出ます。
 
 - **Windows**: 「PC が保護されました」→「詳細情報」→「実行」
 - **Mac**: 一度開いて止められたあと、「システム設定」→「プライバシーとセキュリティ」→「このまま開く」
+
+## 1.6.0 の変更
+
+- **アドレスバーから検索**: 探す言葉をアドレスバーに入れて Enter を押すと、結果を右側に表示する。別の検索画面は無くなり、Ctrl+F (⌘F) はアドレスバーへ移る。「戻る」「進む」で結果とフォルダーを行き来でき、結果を選ぶとプレビューも出る
+- フォルダーの場所をアドレスバーに直接入れるときは、`\GAMES` のように `\` で始める
 
 ## 1.5.0 の新しい機能
 
@@ -39,4 +44,4 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 ## ライセンス
 
-ソースコードは MIT License です。ここにあるアプリは PyQt6 / Qt を含むため、GPL v3 で提供します (無保証)。含まれているソフトとソースコードの入手先は [licenses/README.txt](https://github.com/tetsubs1983/Disk98/blob/v1.5.0/licenses/README.txt)、使ったバージョンは `BUILD_VERSIONS.txt` にあります。
+ソースコードは MIT License です。ここにあるアプリは PyQt6 / Qt を含むため、GPL v3 で提供します (無保証)。含まれているソフトとソースコードの入手先は [licenses/README.txt](https://github.com/tetsubs1983/Disk98/blob/v1.6.0/licenses/README.txt)、使ったバージョンは `BUILD_VERSIONS.txt` にあります。

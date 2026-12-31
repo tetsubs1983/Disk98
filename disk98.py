@@ -16,16 +16,17 @@ from PyQt6.QtCore import (QAbstractTableModel, QByteArray, QEvent, QFileInfo, QM
 from PyQt6.QtGui import (QAction, QColor, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
                          QPalette, QPixmap)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                             QFileDialog, QFileIconProvider, QFormLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                             QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QRadioButton, QSplitter,
-                             QStackedWidget, QToolBar, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                             QFileDialog, QFileIconProvider, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                             QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
+                             QRadioButton, QSplitter, QStackedWidget, QToolBar, QTreeView, QTreeWidget, QTreeWidgetItem,
+                             QVBoxLayout, QWidget)
 
 import osdep
 from d98core import archive, fat, images, repair, search
 from d98core.fat import Volume, find_partitions, format_floppy
 from d98core.images import DiskError, open_image
 
-APP, VERSION = "Disk98", "1.5.0"
+APP, VERSION = "Disk98", "1.6.0"
 MIME = "application/x-disk98-items"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 TEXT_LIMIT = 256 * 1024
@@ -746,18 +747,37 @@ class FoundItem(QTreeWidgetItem):
         return self.keys[c] < other.keys[c]
 
 
-class SearchDialog(QDialog):
-    """ファイル検索。開いたまま、見つけた場所へ移動できる。"""
+class AddressBar(QLineEdit):
+    """場所と検索する言葉の入力欄。クリックすると全体を選び、Esc で元の表示へ戻す。"""
+    cancelled = pyqtSignal()
+
+    entering = False                 # クリックで入力欄に入ってきたところか
+
+    def focusInEvent(self, ev):      # mousePressEvent より先に届く
+        self.entering = ev.reason() == Qt.FocusReason.MouseFocusReason
+        super().focusInEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        super().mouseReleaseEvent(ev)
+        if self.entering and not self.hasSelectedText():
+            self.selectAll()
+        self.entering = False
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key.Key_Escape:
+            self.cancelled.emit()
+        else:
+            super().keyPressEvent(ev)
+
+
+class SearchPanel(QWidget):
+    """検索結果。ファイル一覧と同じ場所に表示する。"""
     LIMIT = 5000
 
     def __init__(self, win):
-        super().__init__(win)
-        self.win, self.index, self.stamp, self.bad = win, [], None, 0
-        self.setWindowTitle("ファイルを検索")
-        self.resize(760, 480)
-        self.word, self.scope = QLineEdit(), QComboBox()
-        self.word.setPlaceholderText("*.LZH　GAME?.*　README など (空白で区切ると、どれかに合うもの)")
-        self.word.setClearButtonEnabled(True)
+        super().__init__()
+        self.win, self.index, self.stamp, self.bad, self.shown = win, [], None, 0, None
+        self.scope = QComboBox()
         self.scope.addItems(["このフォルダー以下", "このディスク全体", "開いているすべてのディスク"])
         self.scope.setCurrentIndex(win.cfg.value("findscope", 1, int))
         self.list = t = LibraryTable()
@@ -765,55 +785,55 @@ class SearchDialog(QDialog):
         t.setRootIsDecorated(False)
         t.setUniformRowHeights(True)
         t.setAlternatingRowColors(True)
+        t.setAllColumnsShowFocus(True)
         t.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        for c, w in enumerate((160, 250, 90, 130)):
+        for c, w in enumerate((150, 170, 80, 130)):
             t.setColumnWidth(c, w)
         t.setSortingEnabled(True)
         t.sortByColumn(1, Qt.SortOrder.AscendingOrder)
+        t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        t.customContextMenuRequested.connect(self._menu)
         self.info = QLabel()
-        bb = QDialogButtonBox()
-        role = QDialogButtonBox.ButtonRole
-        self.b_go = bb.addButton("場所を開く", role.ActionRole)
-        self.b_out = bb.addButton(f"{osdep.OS_NAME} へ取り出す...", role.ActionRole)
-        for b in (self.b_go, self.b_out, bb.addButton("閉じる", role.RejectRole)):
-            b.setAutoDefault(False)         # 入力欄の Enter で押されないようにする
-        lay = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form.addRow("名前", self.word)
-        form.addRow("範囲", self.scope)
-        lay.addLayout(form)
-        for x in (t, self.info, bb):
-            lay.addWidget(x)
-        self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
-        self.timer.setInterval(250)
-        self.timer.timeout.connect(self.run)
-        self.word.textChanged.connect(lambda: self.timer.start())
-        self.word.returnPressed.connect(self._enter)
+        self.info.setTextFormat(Qt.TextFormat.PlainText)
+        self.info.setWordWrap(True)
+        self.b_go, self.b_out = QPushButton("場所を開く"), QPushButton(f"{osdep.OS_NAME} へ取り出す...")
+        self.b_close = QPushButton("検索を閉じる")
+        lay, bar = QVBoxLayout(self), QHBoxLayout()
+        lay.setContentsMargins(4, 4, 4, 0)
+        bar.addWidget(QLabel("範囲"))
+        bar.addWidget(self.scope)
+        bar.addStretch(1)
+        for b in (self.b_go, self.b_out, self.b_close):
+            bar.addWidget(b)
+        lay.addWidget(self.info)
+        lay.addLayout(bar)
+        lay.addWidget(t, 1)
         self.scope.currentIndexChanged.connect(self._scope_changed)
-        t.itemDoubleClicked.connect(lambda it, _: self.go(it))
-        t.activated_paths.connect(lambda: self.go())
-        t.itemSelectionChanged.connect(self._update)
+        t.itemDoubleClicked.connect(lambda it, _: self.enter(it))
+        t.activated_paths.connect(lambda: self.enter())
+        t.itemSelectionChanged.connect(win.on_selection)
         self.b_go.clicked.connect(lambda: self.go())
         self.b_out.clicked.connect(self.export)
-        bb.rejected.connect(self.reject)
-        self._update()
+        self.b_close.clicked.connect(win.close_search)
 
-    def open(self):
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        self.word.setFocus()
-        self.word.selectAll()
-        self.run()
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key.Key_Escape:
+            self.win.close_search()
+        else:
+            super().keyPressEvent(ev)
 
     def _scope_changed(self, i):
         self.win.cfg.setValue("findscope", i)
         self.run()
 
-    def _enter(self):
-        self.run()
+    def _menu(self, pos):
+        if self.list.selectedItems():
+            m = QMenu(self)
+            m.addAction(self.b_go.text(), self.go).setEnabled(self.b_go.isEnabled())
+            m.addAction(self.b_out.text(), self.export)
+            m.exec(self.list.viewport().mapToGlobal(pos))
+
+    def focus_first(self):
         if self.list.topLevelItemCount():
             self.list.setFocus()
             if not self.list.selectedItems():
@@ -821,7 +841,7 @@ class SearchDialog(QDialog):
 
     def _targets(self):
         w = self.win
-        if self.scope.currentIndex() == 2 or not w.vol:
+        if self.scope.currentIndex() == 2:
             return [(v, ()) for m in w.mounts for _, v in m.vols]
         return [(w.vol, w.path if self.scope.currentIndex() == 0 else ())]
 
@@ -846,19 +866,23 @@ class SearchDialog(QDialog):
         self.stamp = stamp
 
     def run(self):
-        self.timer.stop()
-        t = self.list
-        match = search.matcher(self.word.text())
-        hits = []
-        if match:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                ok = self.win.guard(self._load)
-            finally:
-                QApplication.restoreOverrideCursor()
-            if not ok:
-                self.index, self.stamp, self.bad = [], None, 0
-            hits = [x for x in self.index if match(x[2].name, x[2].short)]
+        """今の言葉で探す。前と同じ結果になるときは、選択を保つためそのままにする。"""
+        t, word = self.list, self.win.query
+        match = search.matcher(word or "")
+        if not match or not self.win.vol:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok = self.win.guard(self._load)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not ok:
+            self.index, self.stamp, self.bad = [], None, 0
+        elif self.shown == (word, self.stamp):
+            return
+        self.shown = word, self.stamp
+        hits = [x for x in self.index if match(x[2].name, x[2].short)]
+        t.blockSignals(True)
         t.setSortingEnabled(False)          # 1 行ごとに並べ替えない
         t.clear()
         rows = []
@@ -875,12 +899,16 @@ class SearchDialog(QDialog):
             rows.append(it)
         t.addTopLevelItems(rows)
         t.setSortingEnabled(True)
-        self.info.setText("" if not match else f"{len(hits):,} 個見つかりました"
+        t.blockSignals(False)
+        self.info.setText(f"「{word}」の検索結果　" + (f"{len(hits):,} 個見つかりました" if hits else "見つかりませんでした")
                           + (f" (先頭の {self.LIMIT:,} 個を表示)" if len(hits) > self.LIMIT else "")
                           + (f"　※ 壊れていて読めないフォルダーが {self.bad} 個あります" if self.bad else ""))
-        self._update()
+        self.win.on_selection()
 
-    def _update(self):
+    def selected(self):
+        return [it.hit for it in self.list.selectedItems()]
+
+    def update_buttons(self):
         n = len(self.list.selectedItems())
         self.b_go.setEnabled(n == 1)
         self.b_out.setEnabled(n > 0)
@@ -892,8 +920,18 @@ class SearchDialog(QDialog):
             return True
         self.run()
         self.win.flash("ディスクの内容が変わったため、検索し直しました")
-        self.info.setText("ディスクの内容が変わったため、検索し直しました。" + self.info.text())
         return False
+
+    def enter(self, it=None):
+        """フォルダーは中を開き、ファイルは入っている場所を開く。"""
+        sel = [it] if it else self.list.selectedItems()
+        if len(sel) == 1 and sel[0].hit[2].is_dir:
+            v, path, e = sel[0].hit
+            if self._current(sel):
+                self.win.navigate(v, path + (e.name,))
+                self.win.view.setFocus()
+        else:
+            self.go(it)
 
     def go(self, it=None):
         sel = [it] if it else self.list.selectedItems()
@@ -904,12 +942,11 @@ class SearchDialog(QDialog):
             return
         self.win.navigate(v, path)
         self.win.select_names([e.name])
-        self.win.activateWindow()
         self.win.view.setFocus()
 
     def export(self):
-        sel = [it.hit for it in self.list.selectedItems()]
-        if not self._current(sel):
+        sel = self.selected()
+        if not sel or not self._current(sel):
             return
         # 選んだフォルダーの中身も選ばれていたら、二重に取り出さない
         dirs = [(v, path + (e.name,)) for v, path, e in sel if e.is_dir]
@@ -933,7 +970,7 @@ class SearchDialog(QDialog):
                 dlg.close()
                 dlg.deleteLater()
         if w.guard(work):
-            self.info.setText(f"{len(sel)} 個の項目を {d} へ取り出しました")
+            w.flash(f"{len(sel)} 個の項目を {d} へ取り出しました")
 
 
 class ArchiveDialog(QDialog):
@@ -1007,6 +1044,7 @@ class MainWindow(QMainWindow):
         self.path: tuple[str, ...] = ()
         self.hist, self.hpos, self.busy = [], -1, False
         self.lib_on = True               # ディスク一覧を表示しているか
+        self.query = None                # 検索結果を表示しているとき、その言葉
         self.clip = None                 # (Volume, パス, 短い名前の一覧, 切り取りか, 目印)
         self.tmp = tempfile.mkdtemp(prefix="disk98-")
         self.setWindowIcon(QIcon(resource("Disk98.ico")))
@@ -1039,6 +1077,8 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.addWidget(self.library)
         self.stack.addWidget(self.view)
+        self.found = SearchPanel(self)
+        self.stack.addWidget(self.found)
         self.preview = Preview()
         self.split = QSplitter()
         for w in (self.tree, self.stack, self.preview):
@@ -1075,7 +1115,7 @@ class MainWindow(QMainWindow):
         self.a_back = A("戻る", lambda: self.go_hist(-1), 0xE72B, "Alt+Left")
         self.a_fwd = A("進む", lambda: self.go_hist(1), 0xE72A, "Alt+Right")
         self.a_up = A("上へ", self.go_up, 0xE74A, "Alt+Up")
-        self.a_find = A("検索...", self.find_files, 0xE721, "Ctrl+F", "*.LZH のような書き方でファイルを探す")
+        self.a_find = A("検索", self.find_files, 0xE721, "Ctrl+F", "アドレスバーに *.LZH のような言葉を入れてファイルを探す")
         self.a_reload = A("最新の状態に更新", self.reload_current, 0xE72C, "F5")
         self.a_import = A("取り込む...", self.import_dialog, 0xE8B5, "Ctrl+I", f"{osdep.OS_NAME} のファイルをディスクへ入れる")
         self.a_importd = A("フォルダーを取り込む...", self.import_folder, 0xE8B7)
@@ -1091,7 +1131,7 @@ class MainWindow(QMainWindow):
         self.a_cut = A("切り取り", lambda: self.copy_selected(True), 0xE8C6, "Ctrl+X")
         self.a_copy = A("コピー", lambda: self.copy_selected(False), 0xE8C8, "Ctrl+C")
         self.a_paste = A("貼り付け", self.paste, 0xE77F, "Ctrl+V")
-        self.a_all = A("すべて選択", self.view.selectAll, 0, "Ctrl+A")
+        self.a_all = A("すべて選択", lambda: (self.view if self.query is None else self.found.list).selectAll(), 0, "Ctrl+A")
         self.a_check = A("ディスクを検査", self.check_disk, 0xE9D9)
         self.a_repair = A("開けないディスクを修復...", self.repair_current, 0xE90F)
         self.a_unprotect = A("ライトプロテクトを解除", self.unprotect, 0xE785)
@@ -1135,8 +1175,11 @@ class MainWindow(QMainWindow):
         tb.setIconSize(QSize(18, 18))
         self.addToolBar(tb)
         tb.addActions([self.a_back, self.a_fwd, self.a_up])
-        self.addr = QLineEdit()
+        self.addr = AddressBar()
         self.addr.setMinimumWidth(160)
+        self.addr.setPlaceholderText("検索 (*.LZH など) か、\\ で始まる場所")
+        self.addr.setToolTip("言葉を入れて Enter で検索。\\GAMES のように \\ で始めると、そのフォルダーを開く")
+        self.addr.cancelled.connect(self._addr_cancel)
         self.addr.returnPressed.connect(self._addr_go)
         tb.addWidget(self.addr)
         tb.addActions([self.a_reload, self.a_find])
@@ -1177,14 +1220,19 @@ class MainWindow(QMainWindow):
     def update_state(self):
         # 一覧の表示中は、隠れているファイル一覧に対する操作をすべて無効にする
         lib = self.lib_on or not self.vol
-        v, sel = (None, []) if lib else (self.vol, self.selected())
+        found = not lib and self.query is not None
+        v, sel = (None, []) if lib else (self.vol, [] if found else self.selected())
         self.a_lib.setChecked(lib)
         self.a_lib.setEnabled(bool(self.vol))
-        writable = bool(v) and not v.img.readonly_reason
-        self.stack.setCurrentIndex(1 if v else 0)
+        writable = bool(v) and not found and not v.img.readonly_reason
+        self.stack.setCurrentIndex(2 if found else 1 if v else 0)
+        self.found.update_buttons()
         for a in (self.a_reload, self.a_export, self.a_check, self.a_all, self.a_conv):
             a.setEnabled(bool(v))
-        self.a_find.setEnabled(bool(self.mounts))
+        if found:
+            self.a_export.setEnabled(bool(self.found.selected()))
+        self.a_find.setEnabled(bool(self.vol))
+        self.addr.setEnabled(bool(self.vol))
         cur = None if lib else self._current_mount()
         self.a_close.setEnabled(bool(cur))
         self.a_conv.setEnabled(bool(cur))
@@ -1204,7 +1252,7 @@ class MainWindow(QMainWindow):
         self.a_copy.setEnabled(bool(sel))
         self.a_back.setEnabled(not lib and self.hpos > 0)
         self.a_fwd.setEnabled(not lib and self.hpos + 1 < len(self.hist))
-        self.a_up.setEnabled(bool(v and self.path))
+        self.a_up.setEnabled(bool(v and self.path and not found))
         self.a_unprotect.setEnabled(bool(v) and hasattr(v.img, "protect"))
         self.space.setVisible(bool(v))
         self.gauge.setVisible(bool(v))
@@ -1215,7 +1263,9 @@ class MainWindow(QMainWindow):
             self.addr.setText("")
             self.setWindowTitle(APP)
             return
-        n = len(self.model.rows)
+        if found:
+            sel = [e for _, _, e in self.found.selected()]
+        n = self.found.list.topLevelItemCount() if found else len(self.model.rows)
         t = f"{n} 個の項目"
         if sel:
             t += f"　{len(sel)} 個を選択"
@@ -1228,7 +1278,7 @@ class MainWindow(QMainWindow):
         self.space.setText(f"{v.img.kind} / FAT{v.bits}　空き {human(v.free_bytes)} / {human(v.total_bytes)}")
         self.gauge.setMaximum(1000)
         self.gauge.setValue(used * 1000 // max(1, v.total_bytes))
-        self.addr.setText("\\" + "\\".join(self.path))
+        self.addr.setText(self._addr_text())
         self.setWindowTitle(f"{os.path.basename(v.mount.path)} - {APP}")
 
     # ---- エラー処理 ----
@@ -1404,7 +1454,7 @@ class MainWindow(QMainWindow):
     def _tree_clicked(self, it, _col):
         """選択済みの項目をクリックしたときも、一覧からファイル表示へ戻る。"""
         d = it.data(0, Qt.ItemDataRole.UserRole)
-        if self.lib_on and d and d[0]:
+        if (self.lib_on or self.query is not None) and d and d[0]:
             self.navigate(*d)
 
     def _fill_recent(self):
@@ -1434,7 +1484,7 @@ class MainWindow(QMainWindow):
         self.hist = [h for h in self.hist if h[0].mount is not m]
         self.hpos = len(self.hist) - 1
         if self.vol and self.vol.mount is m:
-            self.vol, self.path = None, ()
+            self.vol, self.path, self.query = None, (), None
             self.model.set_entries([])
             self.preview.show_data("", b"")
         self._rebuild_tree()
@@ -1442,6 +1492,8 @@ class MainWindow(QMainWindow):
             self._show_mount(self.mounts[-1])
         elif not self.vol:
             self.show_library(True)
+        elif self.query is not None:
+            self.found.run()                # 閉じたディスクの結果を消す
         self.update_state()
 
     def _remount(self, m):
@@ -1460,7 +1512,7 @@ class MainWindow(QMainWindow):
             self.error(f"{os.path.basename(m.path)} を読み直せなかったため閉じました。\n\n{e}")
             return False
         new = [v for _, v in m.vols]
-        self.hist = [(new[idx.index(v)], p) if v in idx and idx.index(v) < len(new) else (v, p) for v, p in self.hist]
+        self.hist = [(new[idx.index(h[0])], *h[1:]) if h[0] in idx and idx.index(h[0]) < len(new) else h for h in self.hist]
         self.hist = [h for h in self.hist if h[0] not in idx]
         self.hpos = min(self.hpos, len(self.hist) - 1)
         if self.clip and self.clip[0] in idx:
@@ -1468,6 +1520,7 @@ class MainWindow(QMainWindow):
         if cur >= 0:
             self.vol = new[cur] if cur < len(new) else None
             self.path = path if self.vol else ()
+            self.query = self.query if self.vol else None
         self._rebuild_tree()
         self.refresh()
         return True
@@ -1608,19 +1661,21 @@ class MainWindow(QMainWindow):
     def cwd(self):
         return self.resolve(self.vol, self.path)
 
-    def navigate(self, v, path, record=True):
-        if self.vol is not v or self.path != path:
+    def navigate(self, v, path, record=True, query=None):
+        """フォルダーを表示する。query があれば、そこを基準にした検索結果を表示する。"""
+        if self.vol is not v or self.path != path or self.query != query:
             if record:
-                self.hist = self.hist[:self.hpos + 1] + [(v, path)]
+                self.hist = self.hist[:self.hpos + 1] + [(v, path, query)]
                 self.hpos = len(self.hist) - 1
-        self.vol, self.path, self.lib_on = v, path, False
+        self.vol, self.path, self.query, self.lib_on = v, path, query, False
         self.refresh()
         self._sync_tree()
 
     def go_hist(self, d):
         if 0 <= self.hpos + d < len(self.hist):
             self.hpos += d
-            self.navigate(*self.hist[self.hpos], record=False)
+            v, path, query = self.hist[self.hpos]
+            self.navigate(v, path, False, query)
 
     def go_up(self):
         if self.vol and self.path:
@@ -1628,20 +1683,55 @@ class MainWindow(QMainWindow):
             self.navigate(self.vol, self.path[:-1])
             self.select_names([name])
 
+    def _addr_text(self):
+        return self.query if self.query is not None else "\\" + "\\".join(self.path)
+
     def _addr_go(self):
+        """\\ を含めば場所、そうでなければ検索する言葉。"""
         if not self.vol:
             return
+        text = self.addr.text().strip()
+        where = text.replace("/", "\\").replace("\u00a5", "\\")      # Mac の日本語配列では円記号が入る
+        if "\\" not in where:
+            if search.matcher(text):
+                self.navigate(self.vol, self.path, query=text)
+                if self.found.list.topLevelItemCount():
+                    self.found.focus_first()
+                else:
+                    self.addr.selectAll()       # すぐに打ち直せるようにする
+            else:
+                self.close_search()
+            return
         out, d = [], 0
-        for part in self.addr.text().replace("/", "\\").split("\\"):
+        for part in where.split("\\"):
             if part:
                 e = self.vol.find(d, part)
                 if not e or not e.is_dir:
-                    self.error("フォルダーが見つかりません: " + self.addr.text())
+                    self.error(f"フォルダーが見つかりません: {text}\n\nファイルを探すときは、\\ を付けずに入力してください。")
                     return
                 out.append(e.name)
                 d = e.cluster
         self.navigate(self.vol, tuple(out))
         self.view.setFocus()
+
+    def _addr_cancel(self):
+        """入力をやめて元の表示へ戻す。何も変えていなければ、検索結果を閉じる。"""
+        shown = "" if self.lib_on else self._addr_text()
+        if self.addr.text() != shown:
+            self.addr.setText(shown)
+            self.addr.selectAll()
+        elif self.lib_on:
+            self.library.table.setFocus()
+        elif self.query is not None:
+            self.close_search()
+        else:
+            self.view.setFocus()
+
+    def close_search(self):
+        """検索する前のフォルダーへ戻る。"""
+        if self.vol:
+            self.navigate(self.vol, self.path)
+            self.view.setFocus()
 
     def refresh(self, select=()):
         """現在のフォルダを表示し直す。消えていれば存在する親まで戻る。"""
@@ -1656,6 +1746,8 @@ class MainWindow(QMainWindow):
                     break
                 self.path = self.path[:-1]
         self.model.set_entries(rows)
+        if self.query is not None:
+            self.found.run()
         if select:
             self.select_names(select)
         self.on_selection()
@@ -1681,19 +1773,19 @@ class MainWindow(QMainWindow):
 
     def on_selection(self):
         self.update_state()
-        self.preview.setVisible(self.a_prev.isChecked() and self.stack.currentIndex() == 1)
+        self.preview.setVisible(self.a_prev.isChecked() and self.stack.currentIndex() > 0)
         if self.preview.isHidden():
             return
-        sel = self.selected()
-        if len(sel) != 1 or sel[0].is_dir:
+        sel = [(self.vol, e) for e in self.selected()] if self.query is None else [(v, e) for v, _, e in self.found.selected()]
+        if len(sel) != 1 or sel[0][1].is_dir:
             self.preview.show_data("", b"")
             return
-        e = sel[0]
+        v, e = sel[0]
         if e.size > 16 << 20:
             self.preview.show_data(f"{e.name}\n大きいためプレビューしません", b"")
             return
         try:
-            self.preview.show_data(f"{e.name}　({human(e.size)})", self.vol.read_file(e))
+            self.preview.show_data(f"{e.name}　({human(e.size)})", v.read_file(e))
         except DiskError as err:
             self.preview.show_data(f"{e.name}\n読めません: {err}", b"")
 
@@ -1895,12 +1987,10 @@ class MainWindow(QMainWindow):
         return True
 
     # ---- 検索 ----
-    finder = None
-
     def find_files(self):
-        if not self.finder:
-            self.finder = SearchDialog(self)
-        self.finder.open()
+        """アドレスバーへ移り、すぐに検索する言葉を打てるようにする。"""
+        self.addr.setFocus()
+        self.addr.selectAll()
 
     @staticmethod
     def disk_name(v):
@@ -2223,6 +2313,9 @@ class MainWindow(QMainWindow):
 
     def export_dialog(self):
         if not self.vol:
+            return
+        if self.query is not None:
+            self.found.export()
             return
         items = self.selected() or list(self.model.rows)
         if not items:
