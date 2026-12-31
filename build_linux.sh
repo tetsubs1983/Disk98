@@ -1,9 +1,9 @@
 #!/bin/bash
 # Disk98 の Linux 版のビルド: PyInstaller → .tar.gz と .deb
-# 使い方: ./build_linux.sh 1.4.0     (pip install PyQt6 pyinstaller が必要。ビルドした環境より古い glibc では動かない)
+# 使い方: ./build_linux.sh 1.5.0     (pip install PyQt6 pyinstaller が必要。ビルドした環境より古い glibc では動かない)
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="${1:?バージョンを指定してください (例: ./build_linux.sh 1.4.0)}"
+VERSION="${1:?バージョンを指定してください (例: ./build_linux.sh 1.5.0)}"
 grep -qF "\"Disk98\", \"$VERSION\"" disk98.py || { echo "disk98.py の VERSION が $VERSION ではありません" >&2; exit 1; }
 python3 -m PyInstaller --noconfirm --onedir --windowed --name Disk98 \
     --add-data "$PWD/assets/Disk98.ico:assets" --add-data "$PWD/licenses:licenses" --add-data "$PWD/LICENSE:licenses" \

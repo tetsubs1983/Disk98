@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from .images import DiskError, Image
+from .images import RAW_HD_SHAPES, DiskError, Image
 
 ATTR_RO, ATTR_HIDDEN, ATTR_SYSTEM, ATTR_VOLUME, ATTR_DIR, ATTR_ARCHIVE = 1, 2, 4, 8, 16, 32
 BAD_CHARS = set('"*+,./:;<=>?[\\]| ')
@@ -171,7 +171,7 @@ def find_partitions(img: Image) -> list[Partition]:
         return [Partition(0, img.label, -1, bpb)]
     geos = [(img.heads, img.spt)]
     if img.kind == "ベタ HDD":
-        geos += [(8, 25), (8, 17), (16, 63), (255, 63), (15, 63), (16, 255), (8, 128)]
+        geos += RAW_HD_SHAPES[1:]
     parts = _pc98_table(img, geos) or _mbr(img)
     if not parts:
         bpb = _bpb_at(img, 0)

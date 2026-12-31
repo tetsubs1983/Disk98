@@ -4,16 +4,26 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 
 | パソコン | ファイル |
 |---|---|
-| Windows 10 / 11 (64bit) | `Disk98_Setup_1.4.0.exe` |
-| Mac (Apple Silicon、M1 以降) | `Disk98_1.4.0_mac_arm64.dmg` |
-| Mac (Intel) | `Disk98_1.4.0_mac_x86_64.dmg` |
-| Ubuntu 22.04 以降、Debian 12 以降 (64bit) | `disk98_1.4.0_amd64.deb` |
-| その他の Linux (64bit、glibc 2.35 以降) | `Disk98_1.4.0_linux_x86_64.tar.gz` |
+| Windows 10 / 11 (64bit) | `Disk98_Setup_1.5.0.exe` |
+| Mac (Apple Silicon、M1 以降) | `Disk98_1.5.0_mac_arm64.dmg` |
+| Mac (Intel) | `Disk98_1.5.0_mac_x86_64.dmg` |
+| Ubuntu 22.04 以降、Debian 12 以降 (64bit) | `disk98_1.5.0_amd64.deb` |
+| その他の Linux (64bit、glibc 2.35 以降) | `Disk98_1.5.0_linux_x86_64.tar.gz` |
 
 署名していないため、初回に警告が出ます。
 
 - **Windows**: 「PC が保護されました」→「詳細情報」→「実行」
 - **Mac**: 一度開いて止められたあと、「システム設定」→「プライバシーとセキュリティ」→「このまま開く」
+
+## 1.5.0 の新しい機能
+
+- **別の形式で保存**: 読み書きできるすべての形式に変えて保存できる。新しく増えたのは、フロッピーの NFD r1 / FDD / DCP / DCU / DIM など、ハードディスクの THD / HDD / SLH / VHD (固定・可変) / ベタ。そのディスクを表せない形式は、理由を表示して選べなくする
+- 1.44MB の DIM を開けなかった問題を修正
+
+## 1.4.1 の修正 (1.5.0 に含まれます)
+
+- Windows で、ハードディスクのイメージ (HDI / NHD など) を Disk98 で開いている間、エミュレーターで読めないことがある問題を修正。編集した直後でも、Disk98 を閉じずに読めます
+- エミュレーターが使用中のイメージを読み直せないとき、閉じてしまわず、使い終わるまで待つようにした
 
 ## 1.4.0 の新しい機能
 
@@ -25,8 +35,8 @@ PC-98 エミュレーターの仮想ディスクを、エクスプローラー�
 ## 注意
 
 - 大切なイメージは、必ずコピーしてから使ってください。実物のディスクイメージでの確認は、まだ十分ではありません。
-- エミュレーターで使用中のディスクには書き込まないでください。
+- エミュレーターで使用中のディスクには書き込まないでください。取り出すか終了してから編集し、そのあとで入れ直してください。
 
 ## ライセンス
 
-ソースコードは MIT License です。ここにあるアプリは PyQt6 / Qt を含むため、GPL v3 で提供します (無保証)。含まれているソフトとソースコードの入手先は [licenses/README.txt](https://github.com/tetsubs1983/Disk98/blob/v1.4.0/licenses/README.txt)、使ったバージョンは `BUILD_VERSIONS.txt` にあります。
+ソースコードは MIT License です。ここにあるアプリは PyQt6 / Qt を含むため、GPL v3 で提供します (無保証)。含まれているソフトとソースコードの入手先は [licenses/README.txt](https://github.com/tetsubs1983/Disk98/blob/v1.5.0/licenses/README.txt)、使ったバージョンは `BUILD_VERSIONS.txt` にあります。
